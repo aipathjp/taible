@@ -103,6 +103,87 @@ it('admits a bounded number of paints per frame and removes cancelled panels', a
   expect(pool.getStats()).toMatchObject({ peakPaints: 1, paints: 0 });
 });
 
+it('propagates failed draws and schedules the surviving paints in priority order', () => {
+  const frames: (() => void)[] = [];
+  const pool = new SharedGridBudget({ ...options, frame: run => frames.push(run) });
+  const closed = new AbortController();
+  const paints: number[] = [];
+  const error = new Error('draw failed');
+  pool.paint(() => paints.push(1), open);
+  pool.paint(() => paints.push(2), closed.signal);
+  pool.paint(() => {
+    pool.paint(() => paints.push(3), open, 6);
+    throw error;
+  }, open, 8);
+  expect(frames).toHaveLength(1);
+  expect(frames.shift()!).toThrow(error);
+  expect(pool.getStats()).toMatchObject({ paints: 3, peakPaints: 1 });
+  closed.abort();
+  expect(frames).toHaveLength(1);
+  frames.shift()!();
+  expect(paints).toEqual([3]);
+  frames.shift()!();
+  expect(paints).toEqual([3, 1]);
+  expect(pool.getStats()).toMatchObject({ paints: 0, peakPaints: 1 });
+  expect(frames).toHaveLength(0);
+});
+
+it('counts attempted draws and releases an empty frame after an exception', () => {
+  const frames: (() => void)[] = [];
+  const pool = new SharedGridBudget({ ...options, maxPaintsPerFrame: 2, frame: run => frames.push(run) });
+  const paints: number[] = [];
+  pool.paint(() => paints.push(1), open);
+  pool.paint(() => { throw new Error('last draw'); }, open);
+  expect(frames.shift()!).toThrow('last draw');
+  expect(pool.getStats()).toMatchObject({ paints: 0, peakPaints: 2 });
+  expect(frames).toHaveLength(0);
+  expect(pool.paint(() => paints.push(2), open)).toBe(true);
+  frames.shift()!();
+  expect(paints).toEqual([1, 2]);
+});
+
+it.each([false, true])('withdraws a rejected draw without affecting the next one (concurrent abort: %s)', abort => {
+  const closed = new AbortController();
+  const paints: number[] = [];
+  const frames: (() => void)[] = [];
+  let available = false;
+  const pool = new SharedGridBudget({ ...options, maxQueued: 1, frame: run => {
+    if (!available) {
+      if (abort) closed.abort();
+      throw new Error('frame unavailable');
+    }
+    frames.push(run);
+  } });
+  expect(() => pool.paint(() => paints.push(1), closed.signal)).toThrow('frame unavailable');
+  expect(pool.getStats()).toMatchObject({ paints: 0, peakPaints: 0 });
+  available = true;
+  expect(pool.paint(() => paints.push(2), open)).toBe(true);
+  closed.abort();
+  frames.shift()!();
+  expect(paints).toEqual([2]);
+});
+
+it('resumes an already full queue after a follow-up frame request fails', () => {
+  const frames: (() => void)[] = [];
+  const paints: number[] = [];
+  let available = true;
+  const pool = new SharedGridBudget({ ...options, maxQueued: 1, frame: run => {
+    if (!available) throw new Error('scheduler stopped');
+    frames.push(run);
+  } });
+  pool.paint(() => {
+    paints.push(1);
+    pool.paint(() => paints.push(2), open);
+  }, open);
+  available = false;
+  expect(frames.shift()!).toThrow('scheduler stopped');
+  expect(pool.getStats().paints).toBe(1);
+  available = true;
+  expect(pool.paint(() => paints.push(3), open)).toBe(false);
+  frames.shift()!();
+  expect(paints).toEqual([1, 2]);
+});
+
 it('shares the same limits across six real block caches, including a cancelled scope', async () => {
   const pool = new SharedGridBudget({ ...options, maxConcurrent: 2, timeoutMs: 1000, metrics: new GridMetrics(60000) });
   const models = Array.from({ length: 6 }, (_, n) => new AsyncRowModel({
