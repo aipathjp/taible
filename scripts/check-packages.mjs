@@ -5,7 +5,8 @@ import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { checkContents, component, packages as dirs } from './release-info.mjs';
+import { sourceLock, sourceTools } from './source-lock.mjs';
+import { checkContents, component, packages as dirs, sha256 } from './release-info.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const read = (dir) => JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'));
@@ -87,6 +88,12 @@ function verify(dir, archive, temp) {
 
   const source = join(packed, 'source');
   assert.equal(read(source).packageManager, workspace.packageManager);
+  const tools = sourceTools(workspace, pkg);
+  assert.deepEqual(read(source).devDependencies, tools);
+  const projects = [...included].map(name => read(join(root, 'packages', name)));
+  const expectedLock = sourceLock(readFileSync(join(root, 'pnpm-lock.yaml'), 'utf8'), tools, projects);
+  assert.equal(hash(join(source, 'pnpm-lock.yaml')), sha256(expectedLock),
+    'Source lock differs from the workspace dependency graph');
   for (const name of included) {
     const original = read(join(root, 'packages', name));
     const local = read(join(source, 'packages', name));

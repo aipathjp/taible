@@ -1,7 +1,7 @@
 // pnpm packs this staging directory. The installed package stays independent
 // of the build-only workspace included under source/.
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { sourceLock, sourceTools } from './source-lock.mjs';
 import { copyFileSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join, dirname, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -39,8 +39,7 @@ for (const file of ['tsconfig.base.json', 'pnpm-workspace.yaml']) copy(root, sou
 
 // The source workspace contains only build tools and React peers. It resolves the
 // Taible dependency graph locally even before any package has been published.
-const tools = ['typescript', 'tsup', '@types/node'];
-if (pkg.peerDependencies?.react) tools.push('react', 'react-dom', '@types/react', '@types/react-dom');
+const tools = sourceTools(workspace, pkg);
 writeManifest(source, {
   name: 'taible-source',
   version: workspace.version,
@@ -50,19 +49,19 @@ writeManifest(source, {
   engines: workspace.engines,
   packageManager: workspace.packageManager,
   scripts: { build: workspace.scripts.build, typecheck: workspace.scripts.typecheck },
-  devDependencies: Object.fromEntries(tools.map(name => [name, workspace.devDependencies[name]])),
+  devDependencies: tools,
   pnpm: workspace.pnpm,
 });
 
-const visited = new Set();
+const visited = new Map();
 function addSource(name) {
   if (visited.has(name)) return;
   assert.match(name, /^@ai-path\/tb-[a-z-]+$/);
-  visited.add(name);
   const directory = join('packages', name.slice('@ai-path/tb-'.length));
   const input = join(root, directory);
   const output = join(source, directory);
   const manifest = read(input);
+  visited.set(name, manifest);
   assert.equal(manifest.name, name);
   assert.equal(manifest.version, workspace.version);
   assert.equal(manifest.license, pkg.license);
@@ -82,11 +81,8 @@ function addSource(name) {
 }
 addSource(pkg.name);
 
-// Prune the repository lockfile to the included projects and tools, offline.
-copy(root, source, 'pnpm-lock.yaml');
-execFileSync('pnpm', [
-  'install', '--offline', '--ignore-scripts', '--lockfile-only', '--no-frozen-lockfile',
-], { cwd: source, stdio: ['ignore', 'ignore', 'inherit'] });
+const lock = readFileSync(join(root, 'pnpm-lock.yaml'), 'utf8');
+writeFileSync(join(source, 'pnpm-lock.yaml'), sourceLock(lock, tools, [...visited.values()]));
 
 // The public manifest needs concrete versions and no repository-only hooks.
 delete pkg.scripts;

@@ -4,6 +4,7 @@ import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'n
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { sourceLock, sourceTools } from './source-lock.mjs';
 import {
   checkContents, component, packages, readInventory, selectArchives, selectedKeys, sha256,
 } from './release-info.mjs';
@@ -109,4 +110,56 @@ test('block unexpected dependencies, registry overrides, scripts and sensitive c
   for (const text of ['npm_' + 'x'.repeat(38), '-----BEGIN ' + 'PRIVATE KEY-----', '_authToken' + '=example']) {
     assert.throws(() => checkContents(text), /Potential secret/);
   }
+});
+
+const repositoryFile = path => readFileSync(new URL('../' + path, import.meta.url), 'utf8');
+const repositoryLock = repositoryFile('pnpm-lock.yaml');
+const workspace = JSON.parse(repositoryFile('package.json'));
+const project = name => JSON.parse(repositoryFile('packages/' + name + '/package.json'));
+
+test('source locks retain native builds and peer resolutions without consulting the package store', () => {
+  for (const key of packages) {
+    const names = new Set([key]);
+    for (const name of names) {
+      for (const dep of Object.keys(project(name).dependencies ?? {})) names.add(dep.split('tb-')[1]);
+    }
+    const projects = [...names].map(project);
+    const tools = sourceTools(workspace, projects[0]);
+    const lock = sourceLock(repositoryLock, tools, projects);
+    assert.equal(sourceLock(repositoryLock.replaceAll('\n', '\r\n'), tools, projects.reverse()), lock);
+    assert(!lock.includes('examples/playground') && !lock.includes('publishDirectory:'));
+    assert.equal(lock.includes('  packages/react:'), key === 'react');
+    assert.equal(lock.includes('  react-dom@'), key === 'react');
+    for (const name of packages) assert.equal(lock.includes('  packages/' + name + ':'), names.has(name));
+    for (const native of ['@rollup/rollup-linux-x64-gnu', '@rollup/rollup-darwin-arm64',
+      '@rollup/rollup-win32-x64-msvc', '@esbuild/linux-x64', '@esbuild/darwin-arm64', '@esbuild/win32-x64']) {
+      const edge = "      '" + native + "': ";
+      const resolved = lock.split('\n').find(line => line.startsWith(edge))?.slice(edge.length);
+      assert(resolved, native);
+      const recordHeader = "  '" + native + '@' + resolved + "':\n";
+      const records = repositoryLock.split('\n\n').filter(block => block.startsWith(recordHeader));
+      assert.equal(records.length, 2);
+      for (const record of records) assert(lock.includes(record));
+    }
+    // PostCSS is only an optional peer here. TypeScript is also a direct build dependency.
+    assert.match(lock.split('\n\n').find(block => /^  postcss@[\d.]+:\n    dependencies:/.test(block)), /\n    optional: true$/);
+    assert.match(lock, /\n  typescript@[\d.]+: \{\}\n/);
+  }
+});
+
+test('source lock creation rejects unsupported or incomplete resolutions', () => {
+  const core = project('core');
+  const build = (lock, projects = [core]) => sourceLock(lock, sourceTools(workspace, core), projects);
+  const fail = (pattern, replacement) => {
+    const changed = repositoryLock.replace(pattern, replacement);
+    assert.notEqual(changed, repositoryLock);
+    assert.throws(() => build(changed));
+  };
+  fail("lockfileVersion: '9.0'", "lockfileVersion: '10.0'");
+  fail(/(      tsup:\n        specifier: ).+/, '$1^0.0.1');
+  fail(/(  '@rollup\/rollup-linux-x64-gnu@[^']+':\n    resolution: ).+/, '$1{}');
+  fail(/(      '@rollup\/rollup-linux-x64-gnu': ).+/, '$10.0.0');
+  fail(/(  rollup@[\d.]+:\n)    dependencies:/, '$1    foreignDependencies:');
+  fail(/(  '@rollup\/rollup-darwin-arm64@[^']+':\n    optional: true)/, '$1\n\n$1');
+  assert.throws(() => build(repositoryLock, [project('data')]), /Missing workspace dependency/);
 });
