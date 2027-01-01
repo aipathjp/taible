@@ -1,0 +1,49 @@
+.entry { min-height: 100vh; font: 15px/1.6 system-ui, sans-serif; overflow-wrap: anywhere }
+.entry article { max-width: 1160px; margin: auto; padding: clamp(12px, 3vw, 36px) }
+.entry h1, .entry h2, .entry p { margin: 0 0 .65em }
+.entry h1 { font-size: clamp(23px, 3vw, 32px) }
+.entry h2 { font-size: 19px }
+.entry p, .entry small { font-size: 14px; opacity: .88 }
+.entry section { padding-block: 20px; border-top: 1px solid color-mix(in srgb, currentColor 18%, transparent) }
+.entry [role=grid] { margin-bottom: 12px }
+.entry-tools, .entry-tools label { display: flex; flex-wrap: wrap; align-items: center; gap: 8px }
+.entry-tools { margin: 10px 0 14px; font-size: 14px }
+.entry-tools strong { margin-left: auto; font-variant-numeric: tabular-nums; font-size: 18px }
+.entry-tools :is(select,button,input), .entry section textarea {
+  box-sizing: border-box; max-width: 100%; font: inherit; color: inherit; border-radius: 7px; padding: 6px 10px;
+  background: transparent; border: 1px solid color-mix(in srgb, currentColor 30%, transparent); min-height: 36px;
+}
+.entry-tools button:enabled { cursor: pointer }
+.entry-tools button:disabled { opacity: .5 }
+.entry-tools button:enabled:hover { background: color-mix(in srgb, currentColor 8%, transparent) }
+.entry section textarea { display: block; width: 100% }
+.entry :is(.entry-results input, .entry-results select, .entry-teams button, .entry-stop) {
+  box-sizing: border-box; max-width: 100%; font: inherit; color: inherit; border-radius: 6px; padding: 5px 8px;
+  background: transparent; border: 1px solid color-mix(in srgb, currentColor 30%, transparent);
+}
+.entry :is(.entry-tools,.entry-teams) input:is([type=checkbox],[type=radio]) { min-height: 0; width: 18px; height: 18px; margin: 0; accent-color: #176d64 }
+.entry :is(.entry-tools,.entry-teams) label { min-height: 34px; cursor: pointer }
+.entry .entry-action:enabled, .entry .entry-action:enabled:hover { background: #14655e; color: white; border-color: #14655e }
+.entry .entry-action:enabled:hover { background: #0a514a }
+.entry :is(button,select):enabled { cursor: pointer }
+.entry section :focus-visible, .entry-teams :focus-visible { outline: 2px solid currentColor; outline-offset: 2px }
+.entry-results { list-style: none; margin: 0; padding: 0; max-height: 310px; overflow: auto; font-size: 14px }
+.entry-results li { display: grid; grid-template-columns: 52px 1fr minmax(105px, 1fr) 2fr; gap: 8px; align-items: center;
+  border-top: 1px solid color-mix(in srgb, currentColor 14%, transparent); padding: 8px 5px }
+.entry-results li > span { min-width: 0; white-space: pre-wrap }
+.entry-results label { display: flex; flex-wrap: wrap; align-items: center; gap: 8px }
+.entry-results input { width: 128px }
+.entry-results li:is([data-status=invalid],[data-status=choose],[data-status=warning]) strong {
+  background: #ffebc2; color: #723806; border-radius: 4px; padding: 3px 6px; width: fit-content
+}
+.entry-teams { width: 235px; padding: 6px 12px 10px; box-sizing: border-box; background: Canvas; color: CanvasText;
+  border: 1px solid #929da5; border-radius: 8px; font: 14px/1.4 system-ui, sans-serif; text-align: left; user-select: auto }
+.entry-teams .entry-tools { margin: 0 0 3px; justify-content: space-between }
+.entry-teams .entry-tools strong { font-size: 15px; margin: 0 }
+.entry-team, .entry-team label { display: flex; align-items: center; justify-content: space-between; gap: 6px }
+.entry-teams .entry-action { width: 100%; margin-top: 4px }
+@media (max-width: 540px) {
+  .entry-results li { grid-template-columns: 35px 1fr minmax(80px, 1fr) }
+  .entry-results li > span:last-child:not(:empty) { grid-column: 2 / -1 }
+  .entry-results li > span:empty { display: none }
+}
