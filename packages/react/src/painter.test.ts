@@ -625,3 +625,30 @@ describe('paintScene placeholders (P0-4)', () => {
     expect(texts).not.toContain('0.00');
   });
 });
+
+it('exposes the glass pane while clearing stale glyphs beneath frozen and summary cells', () => {
+  const ctx = createMockContext();
+  const fills: string[] = [];
+  const fill = ctx.fillRect;
+  ctx.fillRect = (...rect) => { fills.push(ctx.fillStyle); fill(...rect); };
+  const plain = { row: 0, col: 0, rect: { x: 0, y: 0, width: 80, height: 24 }, text: 'current', selected: false, active: false };
+  const pinned = { ...plain, text: 'top', frozen: true, selected: true, cfStyle: { background: '#eece84' } };
+  const sum = { ...plain, text: 'total', rect: { ...plain.rect, y: 72 } };
+  const model = scene({ cells: [plain, pinned], summaryCells: [sum] });
+  const theme = { ...defaultTheme, material: 'glass' as const, summaryRowBackground: '#123456' };
+  const viewport = { width: 230, height: 96 };
+  paintScene(ctx, model, theme, viewport);
+  expect(ctx.calls.filter(c => c.method === 'clearRect').map(c => c.args)).toEqual([
+    [0, 0, 230, 96], [0, 0, 80, 24], [0, 72, 80, 24],
+  ]);
+  expect(fills).toEqual(['#eece84', theme.selectionFill, '#12345699']);
+  expect(ctx.calls.filter(c => c.method === 'fillText').map(c => c.args[0])).toEqual(['current', 'top', 'total']);
+  ctx.calls.length = 0;
+  fills.length = 0;
+  paintScene(ctx, scene({ cells: [], activeRect: null }), theme, viewport);
+  expect(methods(ctx)).toContain('clearRect');
+  expect(methods(ctx)).not.toContain('fillText');
+  expect(fills).toEqual([]);
+  paintScene(ctx, model, { ...theme, reduceTransparency: true }, viewport);
+  expect(fills).toEqual([theme.background, theme.background, '#eece84', theme.selectionFill, '#123456']);
+});

@@ -8,6 +8,8 @@
  * component; this module is the framework-agnostic, canvas-side half.
  */
 
+import { resolveCellLayout, textBlock, type CellTextLayout } from './cell-layout.js';
+import { wrapLineHeight } from './measure.js';
 import type { Canvas2D } from './painter.js';
 import type { GridTheme } from './theme.js';
 import type { Rect } from './geometry.js';
@@ -22,18 +24,29 @@ export interface CellRenderContext {
   text: string;
   theme: GridTheme;
   align: CellAlign;
+  textLayout?: CellTextLayout;
+  /** Distinguishes a requested left alignment from the renderer's implicit default. */
+  explicitAlign?: boolean;
   /** Optional text color override (e.g. from conditional formatting). */
   color?: string;
 }
 
 export type CellRenderer = (c: CellRenderContext) => void;
 
+function lineBox(c: CellRenderContext) {
+  const layout = c.textLayout ?? resolveCellLayout(c.theme);
+  return layout && textBlock(c.rect, layout, wrapLineHeight(c.theme.fontSize));
+}
+
 /** Draw clipped, horizontally-aligned text within the cell rect. */
 export function drawCellText(c: CellRenderContext, explicitColor?: string): void {
   if (c.text === '') {
     return;
   }
-  const { ctx, rect, theme } = c;
+  const { ctx, theme } = c;
+  const box = lineBox(c);
+  const rect = box ?? c.rect;
+  const inset = box ? 0 : theme.cellPaddingX;
   ctx.save();
   ctx.beginPath();
   ctx.rect(rect.x, rect.y, rect.width, rect.height);
@@ -42,13 +55,13 @@ export function drawCellText(c: CellRenderContext, explicitColor?: string): void
   let x: number;
   if (c.align === 'right') {
     ctx.textAlign = 'right';
-    x = rect.x + rect.width - theme.cellPaddingX;
+    x = rect.x + rect.width - inset;
   } else if (c.align === 'center') {
     ctx.textAlign = 'center';
     x = rect.x + rect.width / 2;
   } else {
     ctx.textAlign = 'left';
-    x = rect.x + theme.cellPaddingX;
+    x = rect.x + inset;
   }
   ctx.fillText(c.text, x, rect.y + rect.height / 2);
   ctx.restore();
@@ -61,7 +74,7 @@ export const textRenderer: CellRenderer = (c) => {
 
 /** Numbers, right-aligned by default. */
 export const numberRenderer: CellRenderer = (c) => {
-  drawCellText({ ...c, align: c.align === 'left' ? 'right' : c.align });
+  drawCellText({ ...c, align: c.align === 'left' && !c.explicitAlign ? 'right' : c.align });
 };
 
 /** A checkbox box, checked when the value is truthy. */
@@ -74,7 +87,7 @@ export const booleanRenderer: CellRenderer = (c) => {
   ctx.strokeStyle = theme.headerGridLineColor;
   ctx.lineWidth = 1;
   ctx.strokeRect(x, y, size, size);
-  if (isTruthy(c.value)) {
+  if (checkboxChecked(c.value)) {
     ctx.strokeStyle = theme.activeBorder;
     ctx.lineWidth = 2;
     ctx.beginPath();
@@ -86,7 +99,7 @@ export const booleanRenderer: CellRenderer = (c) => {
   ctx.restore();
 };
 
-function isTruthy(value: unknown): boolean {
+export function checkboxChecked(value: unknown): boolean {
   if (typeof value === 'boolean') {
     return value;
   }
@@ -255,7 +268,10 @@ export const linkRenderer: CellRenderer = (c) => {
     drawCellText(c);
     return;
   }
-  const { ctx, rect, theme } = c;
+  const { ctx, theme } = c;
+  const box = lineBox(c);
+  const rect = box ?? c.rect;
+  const inset = box ? 0 : theme.cellPaddingX;
   const color = theme.activeBorder;
   drawCellText(c, color);
   // Underline matching the drawn text: measured width when the context can
@@ -265,19 +281,19 @@ export const linkRenderer: CellRenderer = (c) => {
     measurable.measureText !== undefined
       ? measurable.measureText(c.text).width
       : c.text.length * theme.fontSize * 0.6;
-  const lineLength = Math.min(measured, Math.max(0, rect.width - theme.cellPaddingX * 2));
+  const lineLength = Math.min(measured, Math.max(0, rect.width - inset * 2));
   if (lineLength <= 0) {
     return;
   }
   let x0: number;
   if (c.align === 'right') {
-    x0 = rect.x + rect.width - theme.cellPaddingX - lineLength;
+    x0 = rect.x + rect.width - inset - lineLength;
   } else if (c.align === 'center') {
     x0 = rect.x + rect.width / 2 - lineLength / 2;
   } else {
-    x0 = rect.x + theme.cellPaddingX;
+    x0 = rect.x + inset;
   }
-  // Text is painted with a 'middle' baseline at the cell's vertical center, so
+  // Text is painted with a 'middle' baseline at the line's vertical center, so
   // the underline sits half a font-size below it.
   const y = rect.y + rect.height / 2 + theme.fontSize / 2;
   ctx.save();

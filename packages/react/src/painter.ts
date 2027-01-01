@@ -7,7 +7,9 @@
 
 import { iconColor, lerpColor, type IconMark } from '@ai-path/tb-core';
 import { DEFAULT_COMMENT_MARKER_COLOR, DEFAULT_PLACEHOLDER_COLOR, type GridTheme } from './theme.js';
+import { surfaceMaterial, tint } from './surface.js';
 import type { Scene, CellPaint } from './scene.js';
+import { resolveCellLayout, textBlock } from './cell-layout.js';
 import { defaultCellTypes, type CellTypeRegistry } from './cell-types.js';
 import { wrapLineHeight } from './measure.js';
 
@@ -53,14 +55,23 @@ export function paintScene(
 ): void {
   const dpr = options.dpr ?? 1;
   ctx.save();
-  if (dpr !== 1) {
-    // Scale for high-DPI displays; the component sizes the backing store.
-    scaleForDpr(ctx, dpr);
+  try {
+    // Clear whole backing pixels before scaling. Fractional CSS sizes and DPR
+    // can otherwise leave part of the last pixel visible through a glass grid.
+    ctx.beginPath();
+    ctx.clearRect(0, 0, Math.round(options.width * dpr), Math.round(options.height * dpr));
+    if (dpr !== 1) scaleForDpr(ctx, dpr);
+    paintLayers(ctx, scene, theme, options);
+  } finally {
+    ctx.restore();
   }
+}
 
-  ctx.fillStyle = theme.background;
-  ctx.clearRect(0, 0, options.width, options.height);
-  ctx.fillRect(0, 0, options.width, options.height);
+function paintLayers(ctx: Canvas2D, scene: Scene, theme: GridTheme, options: PaintOptions): void {
+  if (surfaceMaterial(theme) === 'solid') {
+    ctx.fillStyle = theme.background;
+    ctx.fillRect(0, 0, options.width, options.height);
+  }
 
   ctx.font = `${theme.fontSize}px ${theme.fontFamily}`;
   ctx.textBaseline = 'middle';
@@ -69,7 +80,7 @@ export function paintScene(
   const registry = options.cellTypes ?? defaultCellTypes;
 
   // Three passes so frozen (pinned) rows/columns paint over scrolled cells:
-  // scrollable cells first, then single-axis frozen cells on an opaque base,
+  // scrollable cells first, then single-axis frozen cells on a clean base,
   // then the frozen corner (pinned on both axes) on top of everything — an
   // overscan row in a pinned column must not cover the corner cell.
   for (const cell of scene.cells) {
@@ -95,7 +106,7 @@ export function paintScene(
     ctx.strokeRect(r.x + 1, r.y + 1, r.width - 1, r.height - 1);
   }
 
-  // Pinned summary (footer) cells paint last of all — opaque, over scrolled
+  // Pinned summary (footer) cells paint last of all, over scrolled
   // body cells and the active border. Frozen-column summary cells paint after
   // the scrolled ones, mirroring the body's frozen-over-scrolled order.
   const summaryCells = scene.summaryCells ?? [];
@@ -109,11 +120,9 @@ export function paintScene(
       paintSummaryCell(ctx, cell, theme, registry);
     }
   }
-
-  ctx.restore();
 }
 
-/** Paint one pinned summary (footer) cell: an opaque themed background,
+/** Paint one pinned summary (footer) cell with a themed background,
  *  gridlines, a separator over the band's first row, and the cell text. */
 function paintSummaryCell(
   ctx: Canvas2D,
@@ -122,7 +131,10 @@ function paintSummaryCell(
   registry: CellTypeRegistry,
 ): void {
   const { rect } = cell;
-  ctx.fillStyle = theme.summaryRowBackground ?? theme.headerBackground;
+  const background = theme.summaryRowBackground ?? theme.headerBackground;
+  const glass = surfaceMaterial(theme) === 'glass';
+  if (glass) ctx.clearRect(rect.x, rect.y, rect.width, rect.height);
+  ctx.fillStyle = glass ? tint(background, '99') : background;
   ctx.fillRect(rect.x, rect.y, rect.width, rect.height);
 
   // Gridlines (right + bottom edge), matching the body cells.
@@ -153,23 +165,27 @@ function paintSummaryCell(
     text: cell.text,
     theme,
     align: cell.align ?? 'left',
+    textLayout: cell.textLayout,
     color: theme.summaryRowTextColor,
   });
 }
 
-/** Paint a single cell. `opaqueBase` fills the theme background first (for
- *  frozen cells, so scrolled content does not show through). */
+/** Clear scrolled content before painting a pinned cell, on either material. */
 function paintCell(
   ctx: Canvas2D,
   cell: CellPaint,
   theme: GridTheme,
   registry: CellTypeRegistry,
-  opaqueBase: boolean,
+  pinned: boolean,
 ): void {
   const { rect } = cell;
-  if (opaqueBase) {
-    ctx.fillStyle = theme.background;
-    ctx.fillRect(rect.x, rect.y, rect.width, rect.height);
+  if (pinned) {
+    if (surfaceMaterial(theme) === 'glass') {
+      ctx.clearRect(rect.x, rect.y, rect.width, rect.height);
+    } else {
+      ctx.fillStyle = theme.background;
+      ctx.fillRect(rect.x, rect.y, rect.width, rect.height);
+    }
   }
   // Conditional-format background sits below the selection tint.
   if (cell.cfStyle?.background !== undefined) {
@@ -245,7 +261,7 @@ function paintCell(
   // Wrapped text (built by the scene for wrap columns) replaces the default
   // single-line text path; typed/custom renderers never receive `lines`.
   if (cell.lines !== undefined) {
-    paintWrappedText(ctx, rect, cell.lines, theme, cell.align ?? 'left', cell.cfStyle?.color);
+    paintWrappedText(ctx, rect, cell.lines, theme, cell.align ?? 'left', cell.cfStyle?.color, cell.textLayout);
   } else {
     registry.resolve(cell.type)({
       ctx,
@@ -254,6 +270,8 @@ function paintCell(
       text: cell.text,
       theme,
       align: cell.align ?? 'left',
+      textLayout: cell.textLayout,
+      explicitAlign: cell.align !== undefined,
       color: cell.cfStyle?.color,
     });
   }
@@ -274,6 +292,7 @@ function paintCell(
       text: cell.placeholder,
       theme,
       align: cell.align ?? 'left',
+      textLayout: cell.textLayout,
       color: theme.placeholderColor ?? DEFAULT_PLACEHOLDER_COLOR,
     });
   }
@@ -296,8 +315,8 @@ function paintCell(
 
 /**
  * Draw wrapped text lines clipped to the cell. The block is vertically
- * centered when it fits; when the row is too short it is top-aligned so the
- * leading lines stay readable and the overflow clips at the bottom.
+ * aligned inside the insets. When the row is too short it is top-aligned
+ * so the leading lines stay readable and the overflow clips at the bottom.
  */
 function paintWrappedText(
   ctx: Canvas2D,
@@ -306,8 +325,11 @@ function paintWrappedText(
   theme: GridTheme,
   align: 'left' | 'center' | 'right',
   color: string | undefined,
+  layout = resolveCellLayout(theme),
 ): void {
   const lineHeight = wrapLineHeight(theme.fontSize);
+  const inset = layout ? 0 : theme.cellPaddingX;
+  if (layout) rect = textBlock(rect, layout, lines.length * lineHeight);
   ctx.save();
   ctx.beginPath();
   ctx.rect(rect.x, rect.y, rect.width, rect.height);
@@ -316,13 +338,13 @@ function paintWrappedText(
   let x: number;
   if (align === 'right') {
     ctx.textAlign = 'right';
-    x = rect.x + rect.width - theme.cellPaddingX;
+    x = rect.x + rect.width - inset;
   } else if (align === 'center') {
     ctx.textAlign = 'center';
     x = rect.x + rect.width / 2;
   } else {
     ctx.textAlign = 'left';
-    x = rect.x + theme.cellPaddingX;
+    x = rect.x + inset;
   }
   const blockHeight = lines.length * lineHeight;
   const startY =

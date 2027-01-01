@@ -6,7 +6,7 @@
  * boxes. Row-number gutter cells are positioned the same way.
  */
 
-import { columnIndexToLabel, type HeaderLayout } from '@ai-path/tb-core';
+import { columnIndexToLabel, type HeaderCell, type HeaderLayout } from '@ai-path/tb-core';
 import { columnX, rowY, type GridGeometry } from './geometry.js';
 
 export interface PositionedHeader {
@@ -19,8 +19,12 @@ export interface PositionedHeader {
   isGroup: boolean;
   collapsible: boolean;
   collapsed: boolean;
+  /** Zero-based header level. The default letter row has no explicit depth. */
+  depth?: number;
   /** Leaf column index for non-group headers (undefined for group headers). */
   col?: number;
+  /** A group whose first visible leaf belongs to the frozen strip. */
+  frozenGroup?: boolean;
 }
 
 export interface PositionedRowHeader {
@@ -28,11 +32,6 @@ export interface PositionedRowHeader {
   label: string;
   y: number;
   height: number;
-}
-
-/** Does `[aStart,aEnd)` overlap `[bStart,bEnd)`? */
-function overlaps(aStart: number, aEnd: number, bStart: number, bEnd: number): boolean {
-  return aStart < bEnd && bStart < aEnd;
 }
 
 export interface HeaderHeightOptions {
@@ -76,6 +75,86 @@ export function computeHeaderRowHeights(
   return { rows, total: rows.reduce((sum, h) => sum + h, 0) };
 }
 
+interface HeaderBand {
+  cells: readonly HeaderCell[];
+  /** For reordered bands, positions in the original definition order. */
+  moved?: { singles: ReadonlyMap<number, number>; spans: readonly number[] };
+}
+
+/** @internal Project definitions into visual intervals when the column mapping changes. */
+export function indexHeaderBands(
+  layout: HeaderLayout | null,
+  leafToVisual?: (leaf: number) => number,
+): HeaderBand[] {
+  if (!layout || layout.depth === 0) return [];
+  return layout.rows.map(row => {
+    // The original layout already has sorted, disjoint spans in each row.
+    if (!leafToVisual) return { cells: row };
+    const cells: HeaderCell[] = [];
+    let ordered = true;
+    let previousEnd = 0;
+    for (const cell of row) {
+      let startLeaf = Infinity;
+      let endLeaf = 0;
+      for (let leaf = cell.startLeaf; leaf < cell.endLeaf; leaf++) {
+        const visual = leafToVisual(leaf);
+        if (visual < 0) continue;
+        startLeaf = Math.min(startLeaf, visual);
+        endLeaf = Math.max(endLeaf, visual + 1);
+      }
+      if (endLeaf === 0) continue;
+      if (startLeaf < previousEnd) ordered = false;
+      previousEnd = endLeaf;
+      cells.push(startLeaf === cell.startLeaf && endLeaf === cell.endLeaf
+        ? cell : { ...cell, startLeaf, endLeaf });
+    }
+    if (ordered) return { cells };
+    // A move can interleave entire groups. Index individual columns directly
+    // and keep only the nontrivial spans for intersection testing.
+    const singles = new Map<number, number>();
+    const spans: number[] = [];
+    cells.forEach(({ startLeaf, endLeaf }, i) => {
+      if (endLeaf === startLeaf + 1 && !singles.has(startLeaf)) singles.set(startLeaf, i);
+      else spans.push(i);
+    });
+    return { cells, moved: { singles, spans } };
+  });
+}
+
+/** Search each disjoint window without filling the gap after the frozen strip. */
+function* visibleHeaders(bands: readonly HeaderBand[], columns: readonly number[]): Generator<HeaderCell> {
+  const sorted = [...new Set(columns)].sort((a, b) => a - b);
+  for (const { cells, moved } of bands) {
+    if (moved) {
+      // A group can bridge the viewport even with both endpoints off screen.
+      const matches = moved.spans.filter(i => {
+        const cell = cells[i]!;
+        return sorted.some(col => cell.startLeaf <= col && col < cell.endLeaf);
+      });
+      for (const col of sorted) {
+        const index = moved.singles.get(col);
+        if (index !== undefined) matches.push(index);
+      }
+      for (const i of matches.sort((a, b) => a - b)) yield cells[i]!;
+      continue;
+    }
+    let next = 0;
+    for (const col of sorted) {
+      let hi = cells.length;
+      while (next < hi) {
+        const mid = Math.floor((next + hi) / 2);
+        if (cells[mid]!.endLeaf <= col) next = mid + 1;
+        else hi = mid;
+      }
+      const cell = cells[next];
+      if (cell && cell.startLeaf <= col) {
+        yield cell;
+        next++; // A group may span several visible runs. Emit it only once.
+      }
+    }
+  }
+}
+
 /**
  * Position column header cells. When `layout` is provided, multi-level group
  * cells are laid out across `layout.depth` bands; otherwise a single row of
@@ -96,17 +175,24 @@ export function columnHeaderCells(
   scrollLeft: number,
   visibleCols: readonly number[],
   layout: HeaderLayout | null,
-  leafToVisual: (leaf: number) => number = (leaf) => leaf,
+  leafToVisual?: (leaf: number) => number,
   rowHeights?: readonly number[],
 ): PositionedHeader[] {
-  if (visibleCols.length === 0) {
-    return [];
-  }
-  const firstCol = visibleCols[0]!;
-  const lastCol = visibleCols[visibleCols.length - 1]! + 1;
+  if (visibleCols.length === 0) return [];
+  return positionHeaderBands(geom, scrollLeft, visibleCols, indexHeaderBands(layout, leafToVisual), rowHeights);
+}
 
-  if (layout === null || layout.depth === 0) {
-    return visibleCols.map((col) => ({
+/** @internal Apply current viewport and dimensions to a reusable header index. */
+export function positionHeaderBands(
+  geom: GridGeometry,
+  scrollLeft: number,
+  visibleCols: readonly number[],
+  bands: readonly HeaderBand[],
+  rowHeights?: readonly number[],
+): PositionedHeader[] {
+  const columns = visibleCols.filter(Number.isInteger);
+  if (bands.length === 0) {
+    return columns.map((col) => ({
       id: `c${col}`,
       label: columnIndexToLabel(col),
       x: columnX(geom, scrollLeft, col),
@@ -120,48 +206,36 @@ export function columnHeaderCells(
     }));
   }
 
-  const bandHeight = geom.colHeaderHeight / layout.depth;
+  const bandHeight = geom.colHeaderHeight / bands.length;
   // Prefix offsets so a cell's y/height follow the (possibly uneven) rows.
   const offsets: number[] = [0];
-  for (let r = 0; r < layout.depth; r++) {
+  for (let r = 0; r < bands.length; r++) {
     offsets.push(offsets[r]! + (rowHeights?.[r] ?? bandHeight));
   }
   const result: PositionedHeader[] = [];
-  for (const row of layout.rows) {
-    for (const cell of row) {
-      // Visual extent of the cell's still-visible leaves (hidden ones drop out).
-      let minVisual = -1;
-      let maxVisual = -1;
-      for (let leaf = cell.startLeaf; leaf < cell.endLeaf; leaf++) {
-        const visual = leafToVisual(leaf);
-        if (visual < 0) {
-          continue;
-        }
-        if (minVisual === -1 || visual < minVisual) {
-          minVisual = visual;
-        }
-        if (visual > maxVisual) {
-          maxVisual = visual;
-        }
-      }
-      if (minVisual === -1 || !overlaps(minVisual, maxVisual + 1, firstCol, lastCol)) {
-        continue;
-      }
-      const left = columnX(geom, scrollLeft, minVisual);
-      const right = columnX(geom, scrollLeft, maxVisual) + geom.colSizes.getSize(maxVisual);
-      result.push({
-        id: cell.id,
-        label: cell.label,
-        x: left,
-        y: offsets[cell.depth]!,
-        width: right - left,
-        height: offsets[cell.depth + cell.rowSpan]! - offsets[cell.depth]!,
-        isGroup: cell.isGroup,
-        collapsible: cell.collapsible,
-        collapsed: cell.collapsed,
-        ...(cell.isGroup ? {} : { col: minVisual }),
-      });
+  for (const cell of visibleHeaders(bands, columns)) {
+    const first = cell.startLeaf;
+    const last = cell.endLeaf - 1;
+    const left = columnX(geom, scrollLeft, first);
+    let right = columnX(geom, scrollLeft, last) + geom.colSizes.getSize(last);
+    const frozen = first < geom.frozenCols;
+    if (frozen && last >= geom.frozenCols) {
+      // The scrolling end of a straddling group cannot erase its pinned part.
+      right = Math.max(right, geom.rowHeaderWidth + geom.colSizes.getOffset(geom.frozenCols));
     }
+    result.push({
+      id: cell.id,
+      depth: cell.depth,
+      label: cell.label,
+      x: left,
+      y: offsets[cell.depth]!,
+      width: right - left,
+      height: offsets[cell.depth + cell.rowSpan]! - offsets[cell.depth]!,
+      isGroup: cell.isGroup,
+      collapsible: cell.collapsible,
+      collapsed: cell.collapsed,
+      ...(cell.isGroup ? { frozenGroup: frozen } : { col: first }),
+    });
   }
   return result;
 }

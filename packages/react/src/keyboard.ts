@@ -53,6 +53,7 @@ export interface KeyBehaviorOptions {
    * Default true.
    */
   tabNavigation?: boolean;
+  tabMoves?: EnterMoves;
 }
 
 const ARROWS: Record<string, { dRow: number; dCol: number }> = {
@@ -73,6 +74,9 @@ export function interpretKey(input: KeyInput, editing: boolean, options: KeyBeha
   const shift = input.shiftKey === true;
   const enterMoves = options.enterMoves ?? { row: 1, col: 0 };
   const tabNavigation = options.tabNavigation ?? true;
+  const tab = options.tabMoves ?? { row: 0, col: 1 };
+  const tabRow = shift ? negate(tab.row) : tab.row;
+  const tabCol = shift ? negate(tab.col) : tab.col;
   const enterRow = shift ? negate(enterMoves.row) : enterMoves.row;
   const enterCol = shift ? negate(enterMoves.col) : enterMoves.col;
 
@@ -81,7 +85,7 @@ export function interpretKey(input: KeyInput, editing: boolean, options: KeyBeha
       case 'Enter':
         return { type: 'commit', dRow: enterRow, dCol: enterCol };
       case 'Tab':
-        return tabNavigation ? { type: 'commit', dRow: 0, dCol: shift ? -1 : 1 } : { type: 'none' };
+        return tabNavigation ? { type: 'commit', dRow: tabRow, dCol: tabCol } : { type: 'none' };
       case 'Escape':
         return { type: 'cancel' };
       default:
@@ -96,7 +100,7 @@ export function interpretKey(input: KeyInput, editing: boolean, options: KeyBeha
 
   switch (input.key) {
     case 'Tab':
-      return tabNavigation ? { type: 'move', dRow: 0, dCol: shift ? -1 : 1, extend: false } : { type: 'none' };
+      return tabNavigation ? { type: 'move', dRow: tabRow, dCol: tabCol, extend: false } : { type: 'none' };
     case 'Enter':
       if ((options.enterBeginsEditing ?? false) && !shift) {
         return { type: 'edit' };
@@ -131,4 +135,56 @@ export function interpretKey(input: KeyInput, editing: boolean, options: KeyBeha
     return { type: 'edit', initial: input.key };
   }
   return { type: 'none' };
+}
+
+export interface NavigationTarget {
+  row: number;
+  col: number;
+  editable: boolean;
+}
+
+/** Per-table form traversal. Arrow keys always keep their geometric meaning. */
+export interface FormNavigation {
+  tabMoves?: EnterMoves;
+  /** Continue Enter/Tab at the next line, stopping at the last cell. */
+  wrapNavigation?: boolean;
+  /** Return false to skip this visual cell on Enter/Tab. */
+  canNavigate?: (target: NavigationTarget) => boolean;
+  /** Give Enter to navigation instead of a link by setting this to false. */
+  enterActivatesLink?: boolean;
+}
+
+interface NavigationModel {
+  getRowCount(): number;
+  getColCount(): number;
+  getActiveCell(): { row: number; col: number };
+  isCellEditable(row: number, col: number): boolean;
+  selection: { setActive(cell: { row: number; col: number }): void };
+}
+
+/** Every iteration advances strictly along one axis, or along a finite
+ * row-major / column-major sequence. Never cycle on a fully locked form. */
+export function moveWithinForm(
+  grid: NavigationModel, dr: number, dc: number, { canNavigate, wrapNavigation }: FormNavigation,
+) {
+  if ((!dr && !dc) || !Number.isSafeInteger(dr) || !Number.isSafeInteger(dc)) return false;
+  const rows = grid.getRowCount();
+  const cols = grid.getColCount();
+  let { row, col } = grid.getActiveCell();
+  for (;;) {
+    row += dr;
+    col += dc;
+    if (wrapNavigation && !dr) {
+      row += Math.floor(col / cols);
+      col = (col % cols + cols) % cols;
+    } else if (wrapNavigation && !dc) {
+      col += Math.floor(row / rows);
+      row = (row % rows + rows) % rows;
+    }
+    if (!(row >= 0 && row < rows && col >= 0 && col < cols)) return false;
+    if (!canNavigate || canNavigate({ row, col, editable: grid.isCellEditable(row, col) })) {
+      grid.selection.setActive({ row, col });
+      return true;
+    }
+  }
 }

@@ -140,9 +140,8 @@ export function visibleRowStrips(
   const strips: RowStrip[] = [];
   for (let row = 0; row < frozenCount; row++) {
     const top = rowY(geom, scroll, row);
-    if (top < bottom) {
-      strips.push({ row, top, height: sizes.getSize(row) });
-    }
+    if (top >= bottom) return strips;
+    strips.push({ row, top, height: sizes.getSize(row) });
   }
   const frozenSize = frozenExtent(sizes, frozenCount);
   const first = Math.max(frozenCount, sizes.getIndexAt(frozenSize + scroll));
@@ -156,13 +155,26 @@ export function visibleRowStrips(
   return strips;
 }
 
-/** One axis of {@link layoutSignature}: count, total extent, and every override. */
-function axisSignature(sizes: SizeManager): string {
-  const overrides = [...sizes.getOverrides()]
-    .sort((a, b) => a[0] - b[0])
-    .map(([index, size]) => `${index}:${size}`)
-    .join(',');
-  return `${sizes.getCount()}*${sizes.getTotalSize()}|${overrides}`;
+/** @internal Keep the two potentially large axis keys separate from the moving viewport. */
+export function layoutSignatureParts(
+  geom: GridGeometry,
+  scrollLeft: number,
+  scrollTop: number,
+  clientWidth: number,
+  clientHeight: number,
+): readonly [viewport: string, rows: string, columns: string] {
+  const viewport = [
+    scrollLeft,
+    scrollTop,
+    clientWidth,
+    clientHeight,
+    geom.rowHeaderWidth,
+    geom.colHeaderHeight,
+    geom.frozenRows,
+    geom.frozenCols,
+    summaryBandHeight(geom),
+  ].join(';');
+  return [viewport, geom.rowSizes.getLayoutSignature(), geom.colSizes.getLayoutSignature()];
 }
 
 /**
@@ -179,19 +191,8 @@ export function layoutSignature(
   clientWidth: number,
   clientHeight: number,
 ): string {
-  return [
-    scrollLeft,
-    scrollTop,
-    clientWidth,
-    clientHeight,
-    geom.rowHeaderWidth,
-    geom.colHeaderHeight,
-    geom.frozenRows,
-    geom.frozenCols,
-    summaryBandHeight(geom),
-    axisSignature(geom.rowSizes),
-    axisSignature(geom.colSizes),
-  ].join(';');
+  const [viewport, rows, columns] = layoutSignatureParts(geom, scrollLeft, scrollTop, clientWidth, clientHeight);
+  return `${viewport};${rows};${columns}`;
 }
 
 /** Column index at a client x coordinate (within the body), clamped. */

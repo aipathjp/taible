@@ -45,6 +45,13 @@ describe('scrollToCell', () => {
     expect(result).toEqual({ left: 80, top: 40 });
   });
 
+  it('scrolls just far enough in either direction around frozen rows and columns', () => {
+    const g = geom({ frozenCols: 1, frozenRows: 2, summaryRows: 1, summaryRowHeight: 20 });
+    const next = scrollToCell(g, { left: 0, top: 0 }, 190, 100, 10, 5);
+    expect(next).toEqual({ left: 150, top: 160 });
+    expect(scrollToCell(g, next, 190, 100, 2, 1)).toEqual({ left: 0, top: 0 });
+  });
+
   it('clamps to the max scroll', () => {
     const g = geom();
     const result = scrollToCell(g, { left: 0, top: 0 }, 440, 220, 99, 99);

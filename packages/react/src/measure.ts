@@ -74,6 +74,36 @@ export function wrapText(
 }
 
 /**
+ * Only reuse line breaks, never values, permissions or styles. Keep at most
+ * one completed viewport per grid. Entries not painted again are released
+ * after the next frame, including any that became hidden or masked.
+ */
+export function createWrapCache() {
+  type Lines = Map<string, string[]>;
+  let frame: { context: Canvas2D; density: number; revision: number; lines: Lines } | undefined;
+  return {
+    clear() {
+      frame = undefined;
+    },
+    begin(context: Canvas2D, density: number, revision: number): typeof wrapText {
+      const previous = frame?.context === context && frame.density === density && frame.revision === revision
+        ? frame.lines : undefined;
+      const lines: Lines = new Map();
+      frame = { context, density, revision, lines };
+      return (text, width, font, measure) => {
+        if (text.length > 256 || font.length > 256) return wrapText(text, width, font, measure);
+        const key = font.length + ':' + font + width + ':' + text;
+        const hit = lines.get(key);
+        if (hit) return hit;
+        const result = previous?.get(key) ?? wrapText(text, width, font, measure);
+        if (lines.size < 512) lines.set(key, result);
+        return result;
+      };
+    },
+  };
+}
+
+/**
  * Width for a column sized to its widest entry: the maximum measured width over
  * `texts` plus `padding`, clamped to `[min, max]`. An empty list measures as 0.
  */

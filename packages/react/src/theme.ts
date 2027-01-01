@@ -1,6 +1,9 @@
 /** Visual theme for the canvas-rendered grid. All values are plain data so a
  * theme can be serialized, overridden, or swapped at runtime. */
 
+import type { CellPadding, VerticalAlign } from '@ai-path/tb-core';
+import { checkSurface, type GridMaterial } from './surface.js';
+import { checkCellLayout } from './cell-layout.js';
 import { palettes, type ColorPalette, type PaletteName } from './palette.js';
 import { densityPresets, type Density, type DensityTokens } from './density.js';
 
@@ -10,7 +13,25 @@ export const DEFAULT_COMMENT_MARKER_COLOR = '#d64545';
 /** Default color of empty-cell placeholder hints (muted grey). */
 export const DEFAULT_PLACEHOLDER_COLOR = '#9aa5b1';
 
+/** A header stripe, indexed by depth, with zero at the top. */
+export interface HeaderLevelStyle {
+  background?: string;
+  color?: string;
+  fontWeight?: 400 | 500 | 600 | 700;
+  align?: 'left' | 'center' | 'right';
+}
+
 export interface GridTheme {
+  /** Outer corner radius in CSS pixels (0–32). Data and editors remain rectangular. */
+  borderRadius?: number;
+  /** Visual treatment for table surfaces, headers and controls. Text and explicit cell colors stay crisp. */
+  material?: GridMaterial;
+  /** Always render solid surfaces, independent of OS preferences. */
+  reduceTransparency?: boolean;
+  /** Use this theme's row height and number gutter without persisting view changes. */
+  useThemeSizing?: boolean;
+  /** Per-level styling for column headers. Deeper bands fall back to header colors. */
+  headerLevels?: readonly HeaderLevelStyle[];
   fontFamily: string;
   fontSize: number;
   textColor: string;
@@ -33,7 +54,12 @@ export interface GridTheme {
   summaryRowBackground?: string;
   /** Text color of pinned summary (footer) rows; the base text color when unset. */
   summaryRowTextColor?: string;
+  /** Horizontal fallback for unspecified left and right text insets. */
   cellPaddingX: number;
+  /** Applies to data cells, independently of header padding. */
+  cellPadding?: CellPadding;
+  /** Defaults to middle. Aligns the text block within the padded box. */
+  verticalAlign?: VerticalAlign;
   rowHeaderWidth: number;
   colHeaderHeight: number;
   defaultRowHeight: number;
@@ -85,9 +111,16 @@ export const defaultTheme: GridTheme = {
   headerPaddingY: DEFAULT_HEADER_PADDING_Y,
 };
 
-/** Merge a partial override onto the default theme. */
-export function resolveTheme(override?: Partial<GridTheme>): GridTheme {
-  return override ? { ...defaultTheme, ...override } : defaultTheme;
+/** Apply optional overrides. Individual padding edges inherit from the base theme. */
+export function resolveTheme(override?: Partial<GridTheme>, base = defaultTheme): GridTheme {
+  if (!override) return base;
+  checkCellLayout(override);
+  checkSurface(override);
+  const theme = { ...base, ...override };
+  if (base.cellPadding && override.cellPadding) {
+    theme.cellPadding = { ...base.cellPadding, ...override.cellPadding };
+  }
+  return theme;
 }
 
 /** The default font stack, reused by `buildTheme`. */
@@ -110,6 +143,10 @@ export interface BuildThemeOptions {
  * theme: `buildTheme({ palette: 'dark', density: 'compact' })`.
  */
 export function buildTheme(options: BuildThemeOptions = {}): GridTheme {
+  if (options.overrides) {
+    checkCellLayout(options.overrides);
+    checkSurface(options.overrides);
+  }
   const palette: ColorPalette =
     typeof options.palette === 'string' ? palettes[options.palette] : options.palette ?? palettes.light;
   const density: DensityTokens =
@@ -133,4 +170,10 @@ export function buildTheme(options: BuildThemeOptions = {}): GridTheme {
     ...palette,
     ...options.overrides,
   };
+}
+
+/** Match the font used by the DOM label for both sizing and overflow checks. */
+export function headerFont(theme: GridTheme, depth = 0): string {
+  const weight = theme.headerLevels?.[depth]?.fontWeight;
+  return (weight ? weight + ' ' : '') + theme.fontSize + 'px ' + theme.fontFamily;
 }

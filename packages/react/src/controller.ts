@@ -6,8 +6,16 @@
  * therefore unit-testable on its own; the component is a thin view over it.
  */
 
+import { groupedRows, type RowGrouping } from './row-grouping.js';
 import {
   SizeManager,
+  ClipboardBudget,
+  parseNumberInput,
+  protectClipboardText,
+  resolveClipboardLimits,
+  type ClipboardLimits,
+  type ClipboardMode,
+  type ColumnCopyPolicy,
   SelectionModel,
   UndoManager,
   Emitter,
@@ -18,9 +26,7 @@ import {
   ValidationModel,
   DetailModel,
   CommentModel,
-  validators,
   aggregate,
-  distinctValues,
   formatNumber,
   computeCellVisual,
   computeSparkline,
@@ -33,6 +39,8 @@ import {
   type Validator,
   type MergeArea,
   type Command,
+  cellHistoryCost,
+  type PasteParser,
   type CellAddress,
   type CfStyle,
   type SearchOptions,
@@ -44,8 +52,8 @@ import {
   fillRegion,
   toA1,
   parseA1,
-  computeSummaryCell,
   type ColumnDef,
+  type CellCodec,
   type SummaryRowSpec,
 } from '@ai-path/tb-core';
 import {
@@ -54,13 +62,35 @@ import {
   FilterModel,
   NestedRowModel,
   filteredHiddenRows,
+  validateViewQuery,
+  resolveFieldViewQuery,
+  type FieldViewQuery,
+  type ViewFields,
+  type ViewQuery,
+  type ColumnFilter,
+  validateSortConfigs,
+  toggleSortConfig,
+  type SortConfig,
+  type AutoFilter,
+  type FormatFacet,
   type SortDirection,
   type FilterCondition,
   type NestedRowNode,
 } from '@ai-path/tb-data';
-import { SheetEngine, FormulaError, type CellContent } from '@ai-path/tb-formula';
-import type { GridGeometry } from './geometry.js';
-import type { CellAlign } from './cell-types.js';
+import { SheetEngine, FormulaError, type CellContent, type FormulaAccess, type FormulaPolicy } from '@ai-path/tb-formula';
+import {
+  checkCellLayout, resolveCellLayout, type CellLayoutOptions, type CellLayoutTheme, type CellTextLayout,
+} from './cell-layout.js';
+import {
+  PasteReview, type Draft, type Proposal, type PastePlan, type PastePlanOptions,
+  type PasteApplyOptions, type PasteCorrection, type PasteResult,
+} from './paste-review.js';
+import { ClipboardPolicyError, copyRules, outputMask } from './output-policy.js';
+import { ColumnStatistics } from './column-statistics.js';
+import { columnAccess, editorFilter } from './view-columns.js';
+import { defaultTheme } from './theme.js';
+import { spanSize, type GridGeometry } from './geometry.js';
+import { parseBarValue, type CellAlign } from './cell-types.js';
 import { editorKindForType, type EditorKind } from './editors.js';
 import {
   normalizeFlexibleTimeInput,
@@ -72,9 +102,35 @@ import {
 import { formatElapsedDisplay, normalizeElapsedInput, sanitizeElapsedDraft } from './elapsed-time.js';
 import { autoRowHeight, type MeasureText } from './measure.js';
 import { hasFullWidthNumeric, normalizeFullWidth, type FullWidthMode } from './input-normalize.js';
+import {
+  resolveOverscan,
+  resolvePatchLimits,
+  yieldToBrowser,
+  type CellPatch,
+  type CellPatchLimits,
+  type CellPatchOptions,
+  type CellPatchResult,
+  type CellPatchStatus,
+  type GridPerformanceOptions,
+} from './performance.js';
+import { PatchBuffer } from './patch-buffer.js';
 import type { EnterMoves } from './keyboard.js';
+import type { DensitySizing } from './density.js';
 
-export interface GridControllerOptions {
+type RowMetrics = Pick<DensitySizing, 'defaultRowHeight' | 'rowHeaderWidth'>;
+
+export { parseNumberInput, type ClipboardMode } from '@ai-path/tb-core';
+
+type ColumnFitter = (
+  visible: number[],
+  manual: ReadonlyMap<number, number>,
+) => readonly number[] | undefined;
+
+export interface GridControllerOptions extends GridPerformanceOptions {
+  /** Treat leading '=' in all cell writes as literal text. Defaults to 'allow'. */
+  formulaPolicy?: FormulaPolicy;
+  /** Physical columns and reference rectangles for a restricted business sheet. */
+  formulaAccess?: FormulaAccess;
   rowCount: number;
   colCount: number;
   defaultRowHeight?: number;
@@ -111,6 +167,10 @@ export interface GridControllerOptions {
    * copySelection, setCellText, …) keep working. Default false.
    */
   selectionDisabled?: boolean;
+  /** Default mode for clipboard operations, including the React grid. */
+  clipboardMode?: ClipboardMode;
+  /** Upper bounds for clipboard operations, including programmatic copy and paste. */
+  clipboardLimits?: ClipboardLimits;
 }
 
 export interface EditState {
@@ -127,6 +187,8 @@ export interface AutoSizeRowsOptions {
   font: string;
   /** Line height in px — use `wrapLineHeight(theme.fontSize)` to match paint. */
   lineHeight: number;
+  /** Match the active grid's text placement when sizing wrapped and padded cells. */
+  theme?: CellLayoutTheme;
   /** Horizontal cell padding per side (default 6, the theme default). */
   paddingX?: number;
   /** Vertical padding added to the wrapped block height (default 6). */
@@ -137,6 +199,14 @@ export interface AutoSizeRowsOptions {
   rows?: readonly number[];
 }
 
+/** A typed filter choice with its display label and count after other filters. */
+export interface ColumnFacet {
+  value: CellValue;
+  label: string;
+  count: number;
+  selected: boolean;
+}
+
 export interface CellChange {
   row: number;
   col: number;
@@ -144,6 +214,8 @@ export interface CellChange {
   physicalCol: number;
   prev: string;
   next: string;
+  /** Submitted text when a conversion changed it before the write. */
+  input?: string;
 }
 
 /**
@@ -157,7 +229,9 @@ export interface CellChange {
 export type CellCommitSource =
   | 'edit'
   | 'paste'
+  | 'patch'
   | 'fill'
+  | 'replace'
   | 'delete'
   | 'undo'
   | 'redo'
@@ -208,8 +282,8 @@ export interface SetDataOptions {
  * Display-only override hook. Called with the **physical** (data) cell
  * coordinates and the base display text (formatted value). Return a string to
  * replace the painted text for that cell, or null to keep the base display.
- * Stored values, edit text ({@link GridController.getEditText}) and copy
- * output are never affected — this changes presentation only.
+ * The displayed string is also the default clipboard value. Stored values,
+ * edit text and the explicit edit clipboard mode are unchanged.
  */
 export type DisplayOverride = (
   physicalRow: number,
@@ -227,7 +301,7 @@ export type DisplayOverride = (
  * {@link GridController.setColumnEditable} inside
  * {@link GridController.isCellEditable} — any of the three can lock a cell.
  */
-export interface CellMeta {
+export interface CellMeta extends CellLayoutOptions {
   /** Cell background color (wins over conditional-format backgrounds). */
   background?: string;
   /** Cell text color (wins over conditional-format text colors). */
@@ -236,6 +310,8 @@ export interface CellMeta {
   fontWeight?: 'bold' | 'normal';
   /** When true the cell is read-only regardless of column/cell editability. */
   readOnly?: boolean;
+  /** Per-cell choices. Omit to inherit the column, pass [] to allow only clearing. */
+  options?: readonly string[];
 }
 
 /**
@@ -257,7 +333,8 @@ export type ColumnTypeOptions = TimeInputOptions;
 /**
  * Emitted when an edit commit is refused: full-width input on a
  * `fullWidthMode: 'reject'` column, a `commitTransform` returning null for
- * non-empty input, or a column/cell validator failing after commit.
+ * non-empty input, a value outside the effective option list, or a
+ * column/cell validator failing after commit.
  */
 export interface InputRejectEvent {
   /** Visual row of the edited cell. */
@@ -266,7 +343,9 @@ export interface InputRejectEvent {
   col: number;
   /** The raw text whose commit was refused. */
   raw: string;
-  reason: 'fullwidth' | 'transform' | 'validator';
+  /** Converted candidate when a label was resolved but not allowed. */
+  converted?: string;
+  reason: 'fullwidth' | 'transform' | 'validator' | 'option';
 }
 
 /**
@@ -282,6 +361,10 @@ export interface RowsChangeEvent {
 
 interface ControllerEvents {
   change: void;
+  /** A complete data load, including an empty one with unchanged dimensions. */
+  datareplace: void;
+  /** Direct selection changes, excluding re-clamping after a view refresh. */
+  selectionchange: CellAddress;
   edit: EditState | null;
   cellcommit: CellCommitEvent;
   viewstate: GridStateSnapshot;
@@ -355,30 +438,6 @@ function validIndex(index: number, count: number): boolean {
   return Number.isInteger(index) && index >= 0 && index < count;
 }
 
-function loadCellText(value: string | number | boolean | null | undefined): string {
-  if (value === null || value === undefined) {
-    return '';
-  }
-  if (typeof value === 'boolean') {
-    return value ? 'TRUE' : 'FALSE';
-  }
-  return String(value);
-}
-
-/** Coerce an arbitrary value to the raw text used for cell input. */
-function rawCellText(value: unknown): string {
-  if (
-    typeof value === 'string' ||
-    typeof value === 'number' ||
-    typeof value === 'boolean' ||
-    value === null ||
-    value === undefined
-  ) {
-    return loadCellText(value);
-  }
-  return String(value);
-}
-
 /** Physical row of a `"row,col"` metadata key. */
 function rowOfCellKey(key: string): number {
   return Number(key.slice(0, key.indexOf(',')));
@@ -399,40 +458,6 @@ function sparseOrder(order: readonly number[], count: number): number[] {
     }
   }
   return out;
-}
-
-// Optional sign, optional currency symbol, grouped or plain digits, optional
-// decimals, optional trailing percent.
-const FORMATTED_NUMBER = /^([-+]?)\s*[$¥€£]?\s*((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)\s*(%?)$/;
-
-/**
- * Parse a user-typed value into a number, accepting plain numbers and common
- * human formats: thousands separators (`1,234`), a leading currency symbol
- * (`$1,000`, `¥500`), and a trailing percent (`50%` → 0.5). Returns null when
- * the text is not numeric, so callers keep it as text.
- */
-export function parseNumberInput(raw: string): number | null {
-  const t = raw.trim();
-  if (t === '') {
-    return null;
-  }
-  const plain = Number(t);
-  if (Number.isFinite(plain)) {
-    return plain;
-  }
-  const m = FORMATTED_NUMBER.exec(t);
-  if (m === null) {
-    return null;
-  }
-  // The regex guarantees a valid numeric string after stripping commas.
-  let value = Number(m[2]!.replace(/,/g, ''));
-  if (m[1] === '-') {
-    value = -value;
-  }
-  if (m[3] === '%') {
-    value /= 100;
-  }
-  return value;
 }
 
 /**
@@ -460,13 +485,80 @@ export function replaceInText(
   }
 }
 
+interface ColumnCache {
+  current?: ColumnStatistics;
+  writing: boolean;
+}
+
+/** Observe actual writes, including direct calls and user-defined history commands. */
+class GridEngine extends SheetEngine {
+  constructor(
+    private readonly cache: ColumnCache,
+    private readonly beforeWrite: (address: CellAddress) => void,
+    formulaPolicy?: FormulaPolicy,
+    formulaAccess?: FormulaAccess,
+  ) {
+    super({ formulaPolicy, formulaAccess });
+  }
+
+  resetStorage(): void {
+    this.cache.current = undefined;
+    this.resetCells();
+  }
+
+  override setContent(address: CellAddress, value: CellContent): Set<string> {
+    const cache = this.cache;
+    const nested = cache.writing;
+    cache.writing = true;
+    try {
+      this.beforeWrite(address);
+      if (nested) cache.current = undefined;
+      if (cache.current && this.formulaPolicy === 'allow') {
+        // Overwriting an anchor can remove cells from the *previous* spill
+        // outside the new result. The old extent is not available here.
+        // Column-scoped formula access only allows scalar results.
+        const previous = super.getContent(address);
+        if (typeof previous === 'string' && previous.length > 1 && previous[0] === '=') {
+          cache.current = undefined;
+        }
+      }
+      const changed = super.setContent(address, value);
+      if (cache.current && !cache.current.invalidate(changed)) cache.current = undefined;
+      return changed;
+    } catch (error) {
+      // A failed evaluation may have changed more than the requested cell.
+      cache.current = undefined;
+      throw error;
+    } finally {
+      cache.writing = nested;
+    }
+  }
+}
+
+interface HistoryCell extends CellAddress {
+  prev: string;
+}
+
+type PatchOutcome = 'applied' | 'unchanged' | 'rejected';
+
 export class GridController {
-  readonly engine = new SheetEngine();
+  private readonly patchLimits: Required<CellPatchLimits>;
+  private readonly metrics: GridPerformanceOptions['metrics'];
+  // Every physical write and every index mapping mutation invalidates other
+  // in-flight patch requests, even if the new view happens to have the same size.
+  private revision = 0;
+  private readonly columnCache: ColumnCache = { writing: false };
+  private hasValueRules?: boolean;
+  private recording: Map<string, HistoryCell> | null = null;
+  private readonly storage: GridEngine;
+  readonly engine: SheetEngine;
+  private replacement = 0;
   /** Physical-indexed sizes (resize edits these by physical row/col). */
   readonly rowSizes: SizeManager;
   readonly colSizes: SizeManager;
   readonly selection: SelectionModel;
-  readonly undo = new UndoManager();
+  readonly undo: UndoManager;
+  readonly overscan: number;
   /** Conditional-format rules applied across the grid (value-based). */
   readonly conditionalFormat = new ConditionalFormatModel();
   /** Current search matches/navigation state. */
@@ -474,7 +566,10 @@ export class GridController {
   /** Merged cell areas (visual coordinates). */
   readonly merges = new MergeModel();
   /** Per-cell validation; invalid cells are tinted red. Keyed by physical coords. */
-  readonly validation = new ValidationModel();
+  readonly validation = new ValidationModel((row, col) => {
+    const choices = this.physicalOptions(row, col);
+    return choices === undefined ? undefined : (value) => this.allowedChoice(choices, value, col);
+  });
   /** Cell comments (keyed by physical coords, like sparklines/validation). */
   readonly comments = new CommentModel();
   /** Master/detail expansion state (physical row keys). */
@@ -483,6 +578,7 @@ export class GridController {
   private detailHeight = 120;
   /** Allowed option lists for dropdown/autocomplete columns (physical col). */
   private readonly columnOptions = new Map<number, readonly string[]>();
+  private readonly definitionOptions = new Map<number, readonly string[]>();
   /** Excel-style number format patterns per physical column. */
   private readonly columnFormats = new Map<number, string>();
   /** Visual conditional-format rules (color scale / data bar / icon set) per physical column. */
@@ -494,10 +590,12 @@ export class GridController {
   private readonly sortModel = new SortModel();
   private readonly filterModel = new FilterModel();
   private readonly nestedRows = new NestedRowModel([]);
+  private readonly textColumns = new Set<number>();
   private readonly columnTypes = new Map<number, string>();
   /** Custom editor kind per physical column (consumed by the React view). */
   private readonly columnEditors = new Map<number, string>();
   private readonly columnTypeOptions = new Map<number, ColumnTypeOptions>();
+  private readonly columnLayouts = new Map<number, CellLayoutOptions>();
   private readonly columnAligns = new Map<number, CellAlign>();
   /** Text-wrap flags per physical column (default off). */
   private readonly columnWraps = new Map<number, boolean>();
@@ -506,9 +604,16 @@ export class GridController {
   private readonly columnEditable = new Map<number, boolean>();
   private readonly cellReadOnly = new Set<string>();
   private readonly columnInputs = new Map<number, ColumnInputOptions>();
+  private policies = new Map<number, ColumnCopyPolicy>();
+  private reviewDefs = new Map<number, ColumnDef>();
+  private reviewVersion = 0;
+  private readonly pasteParsers = new Map<number, PasteParser>();
+  private readonly pasteParsersFromDefs = new Map<number, PasteParser>();
   private readonly columnInputsFromDefs = new Set<number>();
-  /** Leaf column `field` → physical column, learned from column defs. */
-  private readonly columnFields = new Map<string, number>();
+  /** Current unique field → physical column. A null entry marks an ambiguous name. */
+  private readonly columnFields = new Map<string, number | null>();
+  /** Preserve duplicate and unnamed slots so a preset cannot silently bind to the last matching field. */
+  private viewFields: (string | null)[] = [];
   /** Pinned summary (footer) row specs, rendered below the body. */
   private summarySpecs: readonly SummaryRowSpec[] = [];
   /** Explicit full-width input policy overrides (physical col). */
@@ -528,6 +633,11 @@ export class GridController {
   /** Visible-indexed sizes derived from the view; consumed by geometry(). */
   private viewRowSizes: SizeManager;
   private viewColSizes: SizeManager;
+  /** Defaults written by legacy column definitions are not manual resizes. */
+  private readonly definitionWidths = new Set<number>();
+  private fitColumns: ColumnFitter | null = null;
+  private minRowHeight = 0;
+  private rowMetrics?: RowMetrics;
   readonly rowHeaderWidth: number;
   /** Base header height from options, before multi-line auto-expansion. */
   private readonly baseColHeaderHeight: number;
@@ -545,6 +655,13 @@ export class GridController {
   readonly outsideClickDeselects: boolean;
   /** View-only mode: no selection visuals and no UI selection/edit operations. */
   readonly selectionDisabled: boolean;
+  readonly clipboardMode: ClipboardMode;
+  readonly clipboardLimits: Readonly<Required<ClipboardLimits>>;
+
+  /** Changes on a data write or a remapping of the visible coordinates. */
+  get dataRevision(): number {
+    return this.revision;
+  }
 
   /** Effective column-header band height (px). See {@link getHeaderHeight}. */
   get colHeaderHeight(): number {
@@ -554,6 +671,20 @@ export class GridController {
   private editState: EditState | null = null;
 
   constructor(options: GridControllerOptions) {
+    this.storage = new GridEngine(this.columnCache, ({ row, col }) => {
+      this.revision++;
+      this.validation.cancelPending(row, col);
+      if (this.recording === null) return;
+      const key = row + ',' + col;
+      if (!this.recording.has(key)) {
+        this.recording.set(key, { row, col, prev: this.getPhysicalEditText(row, col) });
+      }
+    }, options.formulaPolicy, options.formulaAccess);
+    this.engine = this.storage;
+    this.undo = new UndoManager({ limit: options.undoLimit, budget: options.undoBudget });
+    this.overscan = resolveOverscan(options.overscan);
+    this.patchLimits = resolvePatchLimits(options);
+    this.metrics = options.metrics;
     this.rowCount = options.rowCount;
     this.colCount = options.colCount;
     this.defaultRowHeight = options.defaultRowHeight ?? 24;
@@ -561,6 +692,13 @@ export class GridController {
     this.rowSizes = new SizeManager({ count: options.rowCount, defaultSize: this.defaultRowHeight });
     this.colSizes = new SizeManager({ count: options.colCount, defaultSize: this.defaultColWidth });
     this.view = new DataView(options.rowCount, options.colCount);
+    const remapped = () => {
+      this.revision++;
+      this.columnCache.current = undefined;
+    };
+    this.view.rows.subscribe(remapped);
+    this.view.cols.subscribe(remapped);
+    this.conditionalFormat.subscribe(() => { this.hasValueRules = undefined; });
     this.viewRowSizes = this.rowSizes;
     this.viewColSizes = this.colSizes;
     this.selection = new SelectionModel({
@@ -577,19 +715,23 @@ export class GridController {
     this.tabNavigation = options.tabNavigation ?? true;
     this.outsideClickDeselects = options.outsideClickDeselects ?? true;
     this.selectionDisabled = options.selectionDisabled ?? false;
+    this.clipboardMode = options.clipboardMode ?? 'display';
+    this.clipboardLimits = Object.freeze(resolveClipboardLimits(options.clipboardLimits));
     this.selection.subscribe(() => {
       if (!this.suppressChangeEvents) {
+        this.emitter.emit('selectionchange', this.getActiveCell());
         this.emitter.emit('change', undefined);
       }
     });
-    // Repaint when the invalid-cell set changes (validation runs on commit).
-    this.validation.subscribe(() => this.emitter.emit('change', undefined));
-    // Repaint when comments change (corner marker + hover tooltip source).
-    this.comments.subscribe(() => this.emitter.emit('change', undefined));
-    // Expanding/collapsing a detail panel changes row heights.
+    // A full load clears several models but publishes one complete view.
+    const repaint = () => {
+      if (!this.suppressChangeEvents) this.emitter.emit('change', undefined);
+    };
+    this.validation.subscribe(repaint);
+    this.comments.subscribe(repaint);
     this.details.subscribe(() => {
-      this.rebuildViewSizes();
-      this.emitter.emit('change', undefined);
+      if (!this.suppressChangeEvents) this.rebuildRowSizes();
+      repaint();
     });
   }
 
@@ -609,6 +751,16 @@ export class GridController {
     return this.view.getColCount();
   }
 
+  /** Rebuild both directions from the same physical slots. A field may become
+   * unique again when the other slot is removed. Never guess among duplicates. */
+  private bindColumnFields(fields: (string | null)[]): void {
+    this.viewFields = fields;
+    this.columnFields.clear();
+    fields.forEach((field, col) => {
+      if (field !== null) this.columnFields.set(field, this.columnFields.has(field) ? null : col);
+    });
+  }
+
   private setPhysicalDimensions(rowCount: number, colCount: number, emit: boolean): void {
     if (rowCount < 0) {
       throw new RangeError(`rowCount must be >= 0, got ${rowCount}`);
@@ -622,6 +774,8 @@ export class GridController {
       return;
     }
 
+    const filters = this.filterModel.getFilters();
+    const sort = this.sortModel.getConfigs();
     if (rowCount > prevRows) {
       this.view.rows.insert(prevRows, rowCount - prevRows);
     } else if (rowCount < prevRows) {
@@ -632,13 +786,23 @@ export class GridController {
       this.view.cols.insert(prevCols, colCount - prevCols);
     } else if (colCount < prevCols) {
       const removed = Array.from({ length: prevCols - colCount }, (_, i) => colCount + i);
+      this.bindColumnFields(this.viewFields.slice(0, colCount));
       this.view.cols.remove(removed);
+      for (const filter of filters) {
+        if (filter.col >= colCount) this.filterModel.remove(filter.col);
+      }
+      this.sortModel.setConfigs(sort.filter(key => key.col < colCount));
     }
 
     this.rowCount = rowCount;
     this.colCount = colCount;
     this.rowSizes.setCount(rowCount);
     this.colSizes.setCount(colCount);
+    if (emit && (filters.length || sort.length)) {
+      this.rebuildColumnSizes();
+      this.refreshView();
+      return;
+    }
     this.rebuildViewSizes();
     this.setSelectionDimensions(this.view.getRowCount(), this.view.getColCount());
     if (emit) {
@@ -667,33 +831,70 @@ export class GridController {
    * managers exactly, so behavior is unchanged.
    */
   private rebuildViewSizes(): void {
+    this.rebuildRowSizes();
+    this.rebuildColumnSizes();
+  }
+
+  private get effectiveRowHeight(): number {
+    return Math.max(this.rowMetrics?.defaultRowHeight ?? this.defaultRowHeight, this.minRowHeight);
+  }
+
+  private rebuildRowSizes(): void {
     const rows = this.view.getRowCount();
-    const cols = this.view.getColCount();
-    const vr = new SizeManager({ count: rows, defaultSize: this.defaultRowHeight });
-    for (let v = 0; v < rows; v++) {
-      const physical = this.view.rows.getPhysicalIndex(v);
-      let size = this.rowSizes.getSize(physical);
+    const defaultSize = this.effectiveRowHeight;
+    const vr = new SizeManager({ count: rows, defaultSize });
+    // Uniform rows need no work, even after changing the font on large grids.
+    const overrides = this.rowSizes.getOverrides();
+    const changed = new Set([...overrides.keys(), ...this.details.expandedRows()]);
+    for (const physical of changed) {
+      const v = this.view.rows.getVisualIndex(physical);
+      if (v < 0) continue;
+      let size = Math.max(overrides.get(physical) ?? defaultSize, this.minRowHeight);
       // Expanded master rows reserve extra height for their detail panel.
       if (this.details.isExpanded(physical)) {
         size += this.detailHeight;
       }
-      if (size !== this.defaultRowHeight) {
+      if (size !== defaultSize) {
         vr.setSize(v, size);
       }
     }
+    this.viewRowSizes = vr;
+  }
+
+  private rebuildColumnSizes(): void {
+    const cols = this.view.getColCount();
+    const widths = this.fitColumns?.(this.view.cols.getVisibleIndexes(), this.colSizes.getOverrides());
     const vc = new SizeManager({ count: cols, defaultSize: this.defaultColWidth });
     for (let v = 0; v < cols; v++) {
-      const size = this.colSizes.getSize(this.view.cols.getPhysicalIndex(v));
+      const size = widths?.[v] ?? this.colSizes.getSize(this.view.cols.getPhysicalIndex(v));
       if (size !== this.defaultColWidth) {
         vc.setSize(v, size);
       }
     }
-    this.viewRowSizes = vr;
     this.viewColSizes = vc;
   }
 
+  /**
+   * @internal Install a viewport-dependent fit without recording the rendered
+   * dimensions as user overrides. Only invalidate geometry when it changes.
+   */
+  setColumnLayout(fit: ColumnFitter | null, minRowHeight = 0, metrics?: RowMetrics): void {
+    const previous = this.viewColSizes;
+    const heightChanged = minRowHeight !== this.minRowHeight ||
+      metrics?.defaultRowHeight !== this.rowMetrics?.defaultRowHeight;
+    const gutterChanged = metrics?.rowHeaderWidth !== this.rowMetrics?.rowHeaderWidth;
+    this.fitColumns = fit;
+    this.minRowHeight = minRowHeight;
+    this.rowMetrics = metrics;
+    if (heightChanged) this.rebuildRowSizes();
+    this.rebuildColumnSizes();
+    if (heightChanged || gutterChanged || this.getColumnWidths().some((width, i) => width !== previous.getSize(i))) {
+      this.emitter.emit('change', undefined);
+    }
+  }
+
   /** A read-only accessor over the engine in physical coordinates. */
-  private engineGet = (row: number, col: number): unknown => {
+  private engineGet = (row: number, col: number): CellValue => {
     const v = this.engine.getValue({ row, col });
     return FormulaError.is(v) ? v.type : v;
   };
@@ -703,47 +904,189 @@ export class GridController {
    * sizes/selection, and emit. Managing hidden directly lets multiple sources
    * (column filters and nested-row collapse) combine cleanly.
    */
-  private refreshView(emit = true): void {
-    this.view.applySort(this.engineGet, this.sortModel.getConfigs());
-    const filterHidden = filteredHiddenRows(
-      this.view.rows.length,
-      (pr, c) => this.engineGet(pr, c),
-      this.filterModel.getFilters(),
-    );
+  private refreshView(
+    emit = true, filters = this.filterModel.getFilters(), update?: () => void, sort = this.sortModel.getConfigs(),
+  ): void {
+    // A column used by both passes (or more than one format priority) is
+    // evaluated only once for this refresh. Never cache values across edits.
+    const used = new Set(filters.map(filter => filter.col));
+    const shared = new Set<number>();
+    for (const key of sort) {
+      if (used.has(key.col)) shared.add(key.col);
+      used.add(key.col);
+    }
+    const access = this.viewAccess(shared);
+    const filterHidden = filteredHiddenRows(this.view.rows.length, access.read, filters, access);
+    const editing = this.editState && this.getPhysicalRow(this.editState.row);
+    this.view.applySort(access.read, sort, access);
+    update?.();
     const hide = new Set<number>([...filterHidden, ...this.nestedRows.hiddenRows()]);
     this.view.rows.setHidden(this.view.rows.getHidden(), false);
     this.view.rows.setHidden([...hide], true);
-    this.rebuildViewSizes();
+    this.rebuildRowSizes();
     this.setSelectionDimensions(this.view.getRowCount(), this.view.getColCount());
+    // A pending draft must never be committed to a different record.
+    if (this.editState && this.getPhysicalRow(this.editState.row) !== editing) this.cancelEdit();
     if (emit) {
       this.emitter.emit('change', undefined);
     }
   }
 
+  private viewAccess(shared = new Set<number>()) {
+    return columnAccess({
+      rowCount: this.view.rows.length,
+      getValue: this.engineGet,
+      display: (row, col, value) => this.displayLabel(col, this.physicalDisplay({ row, col }, value)),
+      meta: this.cellMetaProvider,
+      style: value => this.conditionalFormat.styleFor(value),
+      rules: this.columnVisualRules,
+    }, shared);
+  }
+
+  private filterColumn(visualCol: number): number {
+    if (!validIndex(visualCol, this.getColCount())) throw new RangeError('Invalid view column');
+    return this.getPhysicalCol(visualCol);
+  }
+
+  /** Read the complete typed selection, condition group and format. Legacy
+   * conditions outside the editor's vocabulary remain active until replaced. */
+  getColumnAutoFilter(visualCol: number): AutoFilter | null {
+    const col = this.filterColumn(visualCol);
+    const filter = this.filterModel.get(col);
+    return filter ? editorFilter(filter) : null;
+  }
+
+  /** Apply stable field names in the current view. The optional host list is
+   * in physical order, never visual order. Use null to exclude a column.
+   * Unknown, hidden or ambiguous fields fail before any view changes. */
+  applyFieldViewQuery(input: FieldViewQuery, physicalFields?: ViewFields): void {
+    const fields = physicalFields === undefined
+      ? Array.from({ length: this.colCount }, (_, col) => this.viewFields[col] ?? null)
+      : physicalFields;
+    const query = resolveFieldViewQuery(input, fields);
+    if (fields.length !== this.colCount || fields.some((field, col) =>
+      field !== null && this.viewFields[col] && field !== this.viewFields[col])) {
+      throw new TypeError('View fields do not match the current columns');
+    }
+    const visual = (physical: number) => this.view.cols.getVisualIndex(physical);
+    this.applyViewQuery({
+      replaceFilters: query.replaceFilters,
+      filters: query.filters?.map(({ col, filter }) => ({ col: visual(col), filter })),
+      sort: query.sort?.map(key => ({ ...key, col: visual(key.col) })),
+    });
+  }
+
+  /** Apply column replacements and a complete sort in a single refresh.
+   * The entire query is checked before evaluating any filter or sort key.
+   * Results are committed together, with no intermediate change events.
+   * Pass sortColumns to limit replacement to specific visual columns. Keys
+   * outside that scope, including hidden columns, keep their relative order.
+   * Hidden rows are a presentation feature, never an authorization boundary.
+   */
+  applyViewQuery(input: ViewQuery, options?: { sortColumns: readonly number[] }): void {
+    const { filters = [], replaceFilters, sort } = validateViewQuery(input, this.getColCount());
+    if (!replaceFilters && !filters.length && !sort) return;
+
+    const next = new Map<number, ColumnFilter>();
+    if (!replaceFilters) {
+      for (const item of this.filterModel.getFilters()) next.set(item.col, item);
+    }
+    for (const { col: visualCol, filter } of filters) {
+      const col = this.getPhysicalCol(visualCol);
+      if (filter && Object.keys(filter).length) next.set(col, { col, conditions: [], auto: filter });
+      else next.delete(col);
+    }
+    let keys = sort?.map(key => ({ ...key, col: this.getPhysicalCol(key.col) }));
+    if (keys && options) {
+      const editable = new Set(options.sortColumns.map(col => this.filterColumn(col)));
+      if (keys.some(key => !editable.has(key.col))) throw new RangeError('Column outside sort scope');
+      const replacements = keys;
+      let cursor = 0;
+      const ordered: SortConfig[] = [];
+      for (const previous of this.sortModel.getConfigs()) {
+        if (!editable.has(previous.col)) ordered.push(previous);
+        else if (cursor < replacements.length) ordered.push(replacements[cursor++]!);
+      }
+      ordered.push(...replacements.slice(cursor));
+      keys = validateSortConfigs(ordered, this.view.cols.length);
+    }
+    this.replaceView(keys, [...next.values()]);
+  }
+
+  /** Replace one filter atomically. Pass null or {} to remove it. */
+  setColumnAutoFilter(visualCol: number, input: AutoFilter | null): void {
+    this.filterColumn(visualCol);
+    this.applyViewQuery({ filters: [{ col: visualCol, filter: input }] });
+  }
+
+  /** Clear every filter, retaining the current sort and any collapsed rows. */
+  clearFilters(): void {
+    this.replaceView(undefined, []);
+  }
+
+  /** Re-evaluate the current filters and order after an edit or date rollover. */
+  reapplyView(): void {
+    this.refreshView();
+  }
+
+  private replaceView(sort?: SortConfig[], filters?: ColumnFilter[]): void {
+    this.refreshView(true, filters, () => {
+      if (filters) {
+        this.filterModel.clear();
+        for (const filter of filters) this.filterModel.set(filter);
+      }
+      if (sort) this.sortModel.setConfigs(sort);
+    }, sort);
+    if (sort) this.emitViewState();
+  }
+
+  /** Total priority slots in use, including keys on hidden columns. */
+  get sortLevelCount(): number {
+    return this.sortModel.getConfigs().length;
+  }
+
+  /** Return visible keys in priority order, addressed by current visual columns. */
+  getSortConfigs(): SortConfig[] {
+    return this.sortModel.getConfigs()
+      .map(config => ({ ...config, col: this.view.cols.getVisualIndex(config.col) }))
+      .filter(config => config.col >= 0);
+  }
+
+  /** Replace the complete order using visual columns, without changing filters. */
+  setSortConfigs(configs: readonly SortConfig[]): void {
+    const sort = validateSortConfigs(configs, this.getColCount())
+      .map(config => ({ ...config, col: this.getPhysicalCol(config.col) }));
+    this.replaceView(sort);
+  }
+
+  /** First visible priority for the column, starting at one. */
+  getSortPriority(visualCol: number): number | null {
+    const index = this.getSortConfigs().findIndex(config => config.col === visualCol);
+    return index < 0 ? null : index + 1;
+  }
+
+  /** Restore physical order while retaining all current filter conditions. */
+  clearSort(): void {
+    this.replaceView([]);
+  }
+
   /** Toggle the sort on a (visual) column: none→asc→desc→none. */
   toggleSort(visualCol: number, additive = false): void {
-    this.sortModel.toggle(this.view.cols.getPhysicalIndex(visualCol), additive);
-    this.refreshView();
-    this.emitViewState();
+    const col = this.filterColumn(visualCol);
+    this.replaceView(toggleSortConfig(this.sortModel.getConfigs(), col, additive));
   }
 
   /** Replace the filter on a (visual) column. Empty conditions clear it. */
   setColumnFilter(visualCol: number, conditions: FilterCondition[], conjunction?: 'and' | 'or'): void {
-    const col = this.view.cols.getPhysicalIndex(visualCol);
-    if (conditions.length === 0) {
-      this.filterModel.remove(col);
-    } else {
-      this.filterModel.set({ col, conditions, ...(conjunction ? { conjunction } : {}) });
-    }
-    this.refreshView();
+    const col = this.filterColumn(visualCol);
+    const filters = this.filterModel.getFilters().filter(item => item.col !== col);
+    if (conditions.length) filters.push({ col, conditions, ...(conjunction ? { conjunction } : {}) });
+    this.replaceView(undefined, filters);
   }
 
   /** Clear all sort and filter, returning to the identity view. */
   clearView(): void {
-    this.sortModel.clear();
-    this.filterModel.clear();
-    this.refreshView();
-    this.emitViewState();
+    this.replaceView([], []);
   }
 
   /** Current sort direction for a (visual) column, or null. */
@@ -756,7 +1099,7 @@ export class GridController {
   // ── Column hide / move (visual ops over the column mapper) ──────────────────
   /** Rebuild sizes + selection dims after a column-mapper change, then emit. */
   private refreshColumns(): void {
-    this.rebuildViewSizes();
+    this.rebuildColumnSizes();
     this.setSelectionDimensions(this.view.getRowCount(), this.view.getColCount());
     this.emitter.emit('change', undefined);
   }
@@ -801,7 +1144,7 @@ export class GridController {
   /** Extra height reserved below an expanded master row (default 120). */
   setDetailHeight(height: number): void {
     this.detailHeight = Math.max(0, height);
-    this.rebuildViewSizes();
+    this.rebuildRowSizes();
     this.emitter.emit('change', undefined);
   }
 
@@ -917,7 +1260,9 @@ export class GridController {
     if (hiddenColumns !== undefined) snapshot.hiddenColumns = hiddenColumns;
     if (hiddenRows !== undefined) snapshot.hiddenRows = hiddenRows;
     if (!isIdentityOrder(columnOrder)) snapshot.columnOrder = columnOrder;
-    if (sort.length > 0) snapshot.sort = sort;
+    // Version 1 stores simple keys only. Never persist custom labels, colors
+    // or a partial order that would silently change meaning on restoration.
+    if (sort.length > 0) snapshot.sort = sort.every(key => Object.keys(key).length === 2) ? sort : [];
     if (this.frozenRows !== 0) snapshot.frozenRows = this.frozenRows;
     if (this.frozenCols !== 0) snapshot.frozenCols = this.frozenCols;
     return snapshot;
@@ -926,6 +1271,7 @@ export class GridController {
   /** Apply a captured view state. Out-of-range entries are ignored. */
   applyViewState(snapshot: GridStateSnapshot): void {
     if (snapshot.columnWidths !== undefined) {
+      this.definitionWidths.clear();
       for (const col of this.colSizes.getOverrides().keys()) {
         this.colSizes.resetSize(col);
       }
@@ -984,26 +1330,108 @@ export class GridController {
   }
 
   // ── Faceted (set) filter & aggregation ─────────────────────────────────────
-  /** Distinct values of a (visual) column across all physical rows, with labels. */
-  columnFacets(visualCol: number): { value: CellValue; label: string }[] {
-    const col = this.view.cols.getPhysicalIndex(visualCol);
-    const values: CellValue[] = [];
-    for (let r = 0; r < this.view.rows.length; r++) {
-      values.push(this.engine.getValue({ row: r, col }) as CellValue);
-    }
-    return distinctValues(values, (v) => formatValue(v as never));
+  /** Count choices after all other filters and collapsed rows. Excluding the
+   * target column lets users restore its currently unchecked choices. */
+  private facetSource(visualCol: number) {
+    const col = this.filterColumn(visualCol);
+    const filters = this.filterModel.getFilters();
+    const access = this.viewAccess();
+    const hidden = new Set(filteredHiddenRows(
+      this.view.rows.length, access.read, filters.filter(filter => filter.col !== col), access,
+    ));
+    for (const row of this.nestedRows.hiddenRows()) hidden.add(row);
+    return { col, access, hidden, own: filters.find(filter => filter.col === col) };
   }
 
-  /** Apply a set (`in`) filter to a column; an empty list clears it. */
+  /** Output suppression is a presentation rule. The host still owns the
+   * authorized records, including the underlying physical sheet. */
+  isOutputMasked(visualCol: number): boolean {
+    return this.policies.size > 0 && outputMask(this.policies.get(this.getPhysicalCol(visualCol))) !== undefined;
+  }
+
+  /** Reports only use matching, visible column definitions. A print
+   * allowlist cannot override either the bound or supplied output policy. */
+  canPrintColumn(visualCol: number, definition: ColumnDef): boolean {
+    const col = this.getPhysicalCol(visualCol);
+    const field = this.viewFields[col];
+    if (field && definition.field !== field) return false;
+    return ![this.policies.get(col), definition.copyPolicy].some(policy =>
+      policy === 'noCopy' || outputMask(policy) !== undefined);
+  }
+
+  /** Native editor text and cuts could bypass the formatted grid transfer. */
+  restrictsClipboard(visualCol: number): boolean {
+    const policy = this.policies.get(this.getPhysicalCol(visualCol));
+    return policy !== undefined && policy !== 'formula';
+  }
+
+  /** Choices are keyed by the typed value. Identical labels may represent
+   * different values. A typed filter's checkboxes are independent of its
+   * conditions and format. Legacy filters retain their original checks. */
+  columnFacets(visualCol: number): ColumnFacet[] {
+    if (this.isOutputMasked(visualCol)) return [];
+    const { col, access, hidden, own } = this.facetSource(visualCol);
+    const selected = own?.auto?.values && new Set(own.auto.values);
+    const unchecked = own && !own.auto
+      ? new Set(filteredHiddenRows(this.view.rows.length, access.read, [own])) : undefined;
+    const choices = new Map<CellValue, ColumnFacet>();
+    for (let row = 0; row < this.view.rows.length; row++) {
+      if (hidden.has(row)) continue;
+      const value = access.read(row, col);
+      const choice = choices.get(value);
+      if (choice !== undefined) {
+        choice.count++;
+      } else {
+        const label = access.display(row, col, value);
+        choices.set(value, { value, label, count: 1, selected: selected ? selected.has(value) : !unchecked?.has(row) });
+      }
+    }
+    return [...choices.values()].sort((a, b) => a.label.localeCompare(b.label));
+  }
+
+  /** Available explicit fills, text colors and icon levels in this column. */
+  columnFormatFacets(visualCol: number): FormatFacet[] {
+    if (this.isOutputMasked(visualCol)) return [];
+    const { col, access, hidden } = this.facetSource(visualCol);
+    const choices = new Map<string, FormatFacet>();
+    for (let row = 0; row < this.view.rows.length; row++) {
+      if (hidden.has(row)) continue;
+      const format = access.format(row, col, access.read(row, col));
+      for (const kind of ['background', 'color', 'icon'] as const) {
+        const value = format[kind];
+        if (!value) continue;
+        const key = kind + ':' + value;
+        const previous = choices.get(key);
+        if (previous) previous.count++;
+        else choices.set(key, { kind, value, count: 1 });
+      }
+    }
+    return [...choices.values()];
+  }
+
+  /** Whether the visual column currently has a condition, including a match-none set. */
+  hasColumnFilter(visualCol: number): boolean {
+    return this.filterModel.has(this.getPhysicalCol(visualCol));
+  }
+
+  /** Select typed facet values. An empty array matches no rows. Pass null to clear. */
+  setColumnFacetSelection(visualCol: number, values: readonly CellValue[] | null): void {
+    this.setColumnAutoFilter(visualCol, values === null ? null : { values });
+  }
+
+  /** Legacy set filter: an empty list clears the condition. */
   setColumnSetFilter(visualCol: number, values: readonly CellValue[]): void {
-    if (values.length === 0) {
-      this.setColumnFilter(visualCol, []);
-    } else {
-      this.setColumnFilter(visualCol, [{ kind: 'in', values: [...values] }]);
-    }
+    this.setColumnFacetSelection(visualCol, values.length === 0 ? null : values);
   }
 
-  /** Values of a (visual) column over the currently visible rows. */
+  private columnStatistics(): ColumnStatistics {
+    // A reentrant read during evaluation must not reuse or retain a snapshot
+    // of an intermediate state, even if no statistics were cached before it.
+    if (this.columnCache.writing) return new ColumnStatistics(this.engine, this.view.rows);
+    return this.columnCache.current ??= new ColumnStatistics(this.engine, this.view.rows);
+  }
+
+  /** A fresh, private array for each custom footer callback. */
   private visibleColumnValues(visualCol: number): CellValue[] {
     const rows = this.getRowCount();
     const values: CellValue[] = [];
@@ -1016,7 +1444,8 @@ export class GridController {
 
   /** Aggregate a (visual) column over the currently visible rows. */
   aggregateColumn(visualCol: number, fn: AggregateFn): number | null {
-    return aggregate(this.visibleColumnValues(visualCol), fn);
+    if (this.isOutputMasked(visualCol)) return aggregate([], fn);
+    return this.columnStatistics().result(this.getPhysicalCol(visualCol), fn);
   }
 
   // ── Pinned summary (footer) rows ───────────────────────────────────────────
@@ -1059,20 +1488,25 @@ export class GridController {
    * first visible column) when that column carries no aggregation rule.
    */
   getSummaryDisplay(summaryRow: number, visualCol: number): string {
+    if (this.isOutputMasked(visualCol)) return '';
+    const fields = this.viewFields;
+    const physicalCol = this.getPhysicalCol(visualCol);
     const spec = this.summarySpecs[summaryRow];
     if (spec === undefined) {
       return '';
     }
-    const physicalCol = this.view.cols.getPhysicalIndex(visualCol);
-    for (const [key, rule] of Object.entries(spec.cells)) {
+    const cells = Object.entries(spec.cells);
+    // A caller-supplied accessor may have rebound or hidden the requested column.
+    if (fields !== this.viewFields || physicalCol !== this.getPhysicalCol(visualCol)) return '';
+    for (const [key, rule] of cells) {
       if (this.resolveSummaryKey(key) !== physicalCol) {
         continue;
       }
-      return computeSummaryCell(
-        this.visibleColumnValues(visualCol),
-        rule,
-        typeof rule === 'string' ? this.columnFormats.get(physicalCol) : undefined,
-      );
+      if (typeof rule === 'function') return rule(this.visibleColumnValues(visualCol));
+      const result = this.columnStatistics().result(physicalCol, rule);
+      if (result === null) return '';
+      const format = this.columnFormats.get(physicalCol);
+      return format === undefined ? String(result) : formatNumber(result, format);
     }
     if (spec.label !== undefined) {
       const labelCol = spec.labelCol === undefined ? null : this.resolveSummaryKey(spec.labelCol);
@@ -1089,7 +1523,7 @@ export class GridController {
     const values: CellValue[] = [];
     for (let r = b.top; r <= b.bottom; r++) {
       for (let c = b.left; c <= b.right; c++) {
-        values.push(this.engine.getValue(this.toPhysical(r, c)) as CellValue);
+        if (!this.isOutputMasked(c)) values.push(this.engine.getValue(this.toPhysical(r, c)) as CellValue);
       }
     }
     return values;
@@ -1130,27 +1564,30 @@ export class GridController {
       query,
       options,
     );
-    let changed = 0;
+    const changes: CellChange[] = [];
     this.undo.transaction(() => {
-      for (const m of matches) {
-        const before = this.getEditText(m.row, m.col);
+      for (const { row, col } of matches) {
+        const before = this.getEditText(row, col);
         const after = replaceInText(before, query, replacement, options);
-        if (after !== before) {
-          this.undo.execute(this.setContentCommand(this.toPhysical(m.row, m.col), after));
-          changed++;
-        }
+        if (after !== before) this.writeBatchCell(row, col, this.parseEditorInput(row, col, after), changes);
       }
-    });
-    if (changed > 0) {
-      this.emitter.emit('change', undefined);
-    }
-    return changed;
+    }, 'replace');
+    this.finishBatch('replace', changes);
+    return changes.length;
   }
 
   // ── Merged cells (visual coordinates) ──────────────────────────────────────
+  private grouping?: ReturnType<typeof groupedRows>;
+
+  setRowGrouping(config: RowGrouping | null): void {
+    this.grouping?.dispose();
+    this.grouping = config ? groupedRows(this, config) : undefined;
+    this.emitter.emit('change', undefined);
+  }
+
   /** The merge covering a (visual) cell, or null. */
   getMerge(row: number, col: number): MergeArea | null {
-    return this.merges.getMergeAt(row, col);
+    return this.merges.getMergeAt(row, col) ?? this.grouping?.at(row, col) ?? null;
   }
 
   /** Merge the current selection bounding box into one cell. */
@@ -1260,22 +1697,29 @@ export class GridController {
       colSizes: this.viewColSizes,
       frozenRows: this.frozenRows,
       frozenCols: this.frozenCols,
-      rowHeaderWidth: this.rowHeaderWidth,
+      rowHeaderWidth: this.rowMetrics?.rowHeaderWidth ?? this.rowHeaderWidth,
       colHeaderHeight: this.colHeaderHeight,
       summaryRows: this.summarySpecs.length,
-      summaryRowHeight: this.defaultRowHeight,
+      summaryRowHeight: this.effectiveRowHeight,
     };
   }
 
   /**
    * Display text of a cell (computed value, formatted). When a display
    * override is set and returns a non-null string for the cell, that string
-   * replaces the painted text; stored values, edit text, and copy output are
-   * unaffected.
+   * replaces the painted text and the default clipboard value. Stored values
+   * and the original text returned by copySelection('edit') stay unchanged.
    */
   getDisplay(row: number, col: number): string {
     const p = this.toPhysical(row, col);
-    const value = this.engine.getValue(p);
+    return this.physicalDisplay(p, this.engine.getValue(p));
+  }
+
+  private physicalDisplay(p: CellAddress, value: ReturnType<SheetEngine['getValue']>): string {
+    const mask = outputMask(this.policies.get(p.col));
+    if (mask !== undefined) return mask;
+    const codec = this.reviewDefs.get(p.col)?.codec;
+    if (codec) return codec.format(FormulaError.is(value) ? value.type : value, p);
     const fmt = this.columnFormats.get(p.col);
     // Elapsed durations render as "HH:MM" / "d:HH:MM" while storing "H:MM".
     const base =
@@ -1296,11 +1740,12 @@ export class GridController {
   /**
    * Set (or clear with `null`) the display-only text override. The override
    * receives **physical** (data) coordinates plus the base display text and
-   * returns a replacement string, or null to keep the base display. Display
-   * changes only — {@link getEditText} and {@link copySelection} are
-   * untouched. Emits a change so the grid repaints immediately.
+   * returns a replacement string, or null to keep the base display.
+   * Affects the painted text and default copy output. Emits a change so
+   * the grid repaints immediately.
    */
   setDisplayOverride(fn: DisplayOverride | null): void {
+    this.reviewVersion++;
     this.displayOverride = fn;
     this.emitter.emit('change', undefined);
   }
@@ -1319,6 +1764,7 @@ export class GridController {
    * {@link isCellEditable}. Emits a change so the grid repaints immediately.
    */
   setCellMetaProvider(fn: CellMetaProvider | null): void {
+    this.reviewVersion++;
     this.cellMetaProvider = fn;
     this.emitter.emit('change', undefined);
   }
@@ -1347,18 +1793,23 @@ export class GridController {
    * next scene build simply re-reads it for every visible cell.
    */
   refreshCellMeta(): void {
+    this.reviewVersion++;
     this.emitter.emit('change', undefined);
   }
 
   /** Raw computed value of a cell (for value-based renderers / formatting). */
   getValue(row: number, col: number): unknown {
+    if (this.isOutputMasked(col)) return null;
     const v = this.engine.getValue(this.toPhysical(row, col));
     return FormulaError.is(v) ? v.type : v;
   }
 
   /** Raw editable text of a cell (`=formula` or literal). */
   getEditText(row: number, col: number): string {
-    const content = this.engine.getContent(this.toPhysical(row, col));
+    const p = this.toPhysical(row, col);
+    const mask = outputMask(this.policies.get(p.col));
+    if (mask !== undefined) return mask;
+    const content = this.engine.getContent(p);
     return content === null ? '' : String(content);
   }
 
@@ -1381,34 +1832,21 @@ export class GridController {
     }
   }
 
-  private captureContent(): Map<string, string> {
-    const snapshot = new Map<string, string>();
-    for (let row = 0; row < this.rowCount; row++) {
-      for (let col = 0; col < this.colCount; col++) {
-        const text = this.getPhysicalEditText(row, col);
-        if (text !== '') {
-          snapshot.set(`${row},${col}`, text);
-        }
-      }
-    }
-    return snapshot;
-  }
-
-  private diffContent(before: ReadonlyMap<string, string>): CellChange[] {
+  /** Diff only cells actually touched during replay, in stable physical order. */
+  private historyChanges(cells: Map<string, HistoryCell>): CellChange[] {
     const changes: CellChange[] = [];
-    for (let row = 0; row < this.rowCount; row++) {
-      for (let col = 0; col < this.colCount; col++) {
-        const key = `${row},${col}`;
-        const prev = before.get(key) ?? '';
-        const next = this.getPhysicalEditText(row, col);
-        if (prev !== next) {
-          const visualRow = this.view.rows.getVisualIndex(row);
-          const visualCol = this.view.cols.getVisualIndex(col);
-          changes.push({ row: visualRow, col: visualCol, physicalRow: row, physicalCol: col, prev, next });
-        }
+    for (const { row, col, prev } of cells.values()) {
+      if (!validIndex(row, this.rowCount) || !validIndex(col, this.colCount)) continue;
+      const next = this.getPhysicalEditText(row, col);
+      if (prev !== next) {
+        changes.push({
+          row: this.view.rows.getVisualIndex(row),
+          col: this.view.cols.getVisualIndex(col),
+          physicalRow: row, physicalCol: col, prev, next,
+        });
       }
     }
-    return changes;
+    return changes.sort((a, b) => a.physicalRow - b.physicalRow || a.physicalCol - b.physicalCol);
   }
 
   // ── Column type & alignment (keyed by physical column) ─────────────────────
@@ -1418,6 +1856,7 @@ export class GridController {
    * columns); omitting it clears any previously-set options.
    */
   setColumnType(col: number, type: string, options?: ColumnTypeOptions): void {
+    this.reviewVersion++;
     this.columnTypes.set(col, type);
     if (options === undefined) {
       this.columnTypeOptions.delete(col);
@@ -1441,6 +1880,23 @@ export class GridController {
     return this.columnAligns.get(this.view.cols.getPhysicalIndex(visualCol));
   }
   /** Enable/disable text wrapping for a physical column. */
+  /** @internal Avoid per-cell placement lookups for unstyled grids. */
+  hasColumnTextLayout(): boolean {
+    return this.columnLayouts.size > 0;
+  }
+
+  /** Text placement for a visual column, following move and hide operations. */
+  getColumnTextLayout(visualCol: number, theme: CellLayoutTheme = defaultTheme): CellTextLayout | undefined {
+    return resolveCellLayout(theme, this.columnLayouts.get(this.view.cols.getPhysicalIndex(visualCol)));
+  }
+
+  /** Opt-in text placement for a visual cell. Omitted when the legacy defaults apply. */
+  getCellTextLayout(
+    row: number, col: number, theme: CellLayoutTheme = defaultTheme, meta = this.getCellMeta(row, col),
+  ): CellTextLayout | undefined {
+    return resolveCellLayout(theme, this.columnLayouts.get(this.view.cols.getPhysicalIndex(col)), meta);
+  }
+
   setColumnWrap(col: number, wrap: boolean): void {
     this.columnWraps.set(col, wrap);
     this.emitter.emit('change', undefined);
@@ -1462,7 +1918,7 @@ export class GridController {
   /**
    * Set (or clear with `null`) the placeholder hint painted inside empty
    * cells of a physical column (e.g. `"0.00"` / `"00:00"` / `"YYYY-MM-DD"`).
-   * Display-only: stored values, copy output, and edit text are unaffected.
+   * Placeholder hints are excluded from clipboard data in both modes.
    */
   setColumnPlaceholder(col: number, hint: string | null): void {
     if (hint === null) {
@@ -1482,27 +1938,51 @@ export class GridController {
   }
 
   setColumnEditable(visualCol: number, editable: boolean): void {
+    this.reviewVersion++;
     this.columnEditable.set(this.view.cols.getPhysicalIndex(visualCol), editable);
     this.emitter.emit('change', undefined);
   }
 
   /** Apply rich physical column definitions as one non-viewstate update. */
-  applyColumnDefs(defs: readonly ColumnDef[]): void {
+  applyColumnDefs(defs: readonly ColumnDef[], fitWidths = false): void {
+    defs.forEach(checkCellLayout);
+    const policies = copyRules(defs);
+    const names = defs.slice(0, this.colCount).map(def => def.field || null);
+    this.policies = policies;
+    this.bindColumnFields(names);
+    this.columnCache.current = undefined;
+    this.reviewVersion++;
+    this.reviewDefs.clear();
+    defs.forEach((def, col) => {
+      if (def.codec || def.review || def.emptyValue !== undefined) this.reviewDefs.set(col, def);
+    });
+    if (this.editState && (this.isOutputMasked(this.editState.col) ||
+        this.reviewDefs.has(this.getPhysicalCol(this.editState.col)))) this.cancelEdit();
+    this.textColumns.clear();
+    this.columnLayouts.clear();
+    this.pasteParsersFromDefs.clear();
+    this.definitionOptions.clear();
+    if (fitWidths) {
+      for (const col of this.definitionWidths) this.colSizes.resetSize(col);
+      this.definitionWidths.clear();
+    }
     defs.forEach((def, physicalCol) => {
+      if (def.preserveText === true) this.textColumns.add(physicalCol);
       if (!validIndex(physicalCol, this.colCount)) {
         return;
       }
-      if (def.field !== undefined && def.field !== '') {
-        this.columnFields.set(def.field, physicalCol);
-      }
-      if (def.width !== undefined) {
+      if (!fitWidths && def.width !== undefined) {
         this.colSizes.setSize(physicalCol, def.width);
+        this.definitionWidths.add(physicalCol);
       }
       if (def.type !== undefined) {
         this.columnTypes.set(physicalCol, def.type);
       }
       if (def.editor !== undefined) {
         this.columnEditors.set(physicalCol, def.editor);
+      }
+      if (def.cellPadding !== undefined || def.verticalAlign !== undefined) {
+        this.columnLayouts.set(physicalCol, { cellPadding: def.cellPadding, verticalAlign: def.verticalAlign });
       }
       if (def.align !== undefined) {
         this.columnAligns.set(physicalCol, def.align);
@@ -1517,11 +1997,13 @@ export class GridController {
         this.columnFormats.set(physicalCol, def.format);
       }
       if (def.options !== undefined) {
-        this.columnOptions.set(physicalCol, def.options);
-        this.validation.setColumnValidator(physicalCol, validators.list(def.options));
+        this.definitionOptions.set(physicalCol, def.options);
       }
       if (def.editable !== undefined) {
         this.columnEditable.set(physicalCol, def.editable);
+      }
+      if (def.parsePaste !== undefined) {
+        this.pasteParsersFromDefs.set(physicalCol, def.parsePaste);
       }
       if (def.fullWidthMode !== undefined) {
         this.columnFullWidthModes.set(physicalCol, def.fullWidthMode);
@@ -1534,11 +2016,12 @@ export class GridController {
         this.columnInputsFromDefs.add(physicalCol);
       }
     });
-    this.rebuildViewSizes();
+    this.rebuildColumnSizes();
     this.emitter.emit('change', undefined);
   }
 
   setCellReadOnly(visualRow: number, visualCol: number, readOnly: boolean): void {
+    this.reviewVersion++;
     const p = this.toPhysical(visualRow, visualCol);
     const key = `${p.row},${p.col}`;
     if (readOnly) {
@@ -1550,7 +2033,16 @@ export class GridController {
   }
 
   isCellEditable(visualRow: number, visualCol: number): boolean {
-    const p = this.toPhysical(visualRow, visualCol);
+    // Reviewed columns have a dedicated asynchronous write path.
+    if (this.reviewDefs.has(this.getPhysicalCol(visualCol))) return false;
+    if (!validIndex(visualRow, this.getRowCount()) || !validIndex(visualCol, this.getColCount())) return false;
+    return this.isPhysicalCellEditable(this.toPhysical(visualRow, visualCol));
+  }
+
+  /** History addresses remain physical even if their visual rows or columns are hidden. */
+  private isPhysicalCellEditable(p: CellAddress): boolean {
+    if (outputMask(this.policies.get(p.col)) !== undefined) return false;
+    if (!validIndex(p.row, this.rowCount) || !validIndex(p.col, this.colCount)) return false;
     if (this.cellReadOnly.has(`${p.row},${p.col}`)) {
       return false;
     }
@@ -1562,7 +2054,16 @@ export class GridController {
     return this.columnEditable.get(p.col) ?? true;
   }
 
+  /** Override the column definition's paste parser. Pass null to restore it. */
+  setColumnPasteParser(visualCol: number, parser: PasteParser | null): void {
+    this.reviewVersion++;
+    const col = this.view.cols.getPhysicalIndex(visualCol);
+    if (parser === null) this.pasteParsers.delete(col);
+    else this.pasteParsers.set(col, parser);
+  }
+
   setColumnInput(visualCol: number, options: ColumnInputOptions | null): void {
+    this.reviewVersion++;
     const physicalCol = this.view.cols.getPhysicalIndex(visualCol);
     this.columnInputsFromDefs.delete(physicalCol);
     if (options === null) {
@@ -1578,6 +2079,7 @@ export class GridController {
    * `'normalize'`.
    */
   setColumnFullWidthMode(visualCol: number, mode: FullWidthMode | null): void {
+    this.reviewVersion++;
     const physicalCol = this.view.cols.getPhysicalIndex(visualCol);
     if (mode === null) {
       this.columnFullWidthModes.delete(physicalCol);
@@ -1631,20 +2133,56 @@ export class GridController {
   }
 
   // ── Editors, options & validation ──────────────────────────────────────────
-  /**
-   * Set the allowed option list for a column (used by `dropdown`/`autocomplete`
-   * cell types). A `dropdown` column additionally gets a list validator so that
-   * a value outside the options is flagged invalid.
-   */
+  /** Set a physical column's allowed values. A cell-specific list takes priority. */
   setColumnOptions(col: number, options: readonly string[]): void {
+    this.reviewVersion++;
     this.columnOptions.set(col, options);
-    this.validation.setColumnValidator(col, validators.list(options));
     this.emitter.emit('change', undefined);
   }
 
   /** Options for a column (by visual index), or undefined when none set. */
   getColumnOptions(visualCol: number): readonly string[] | undefined {
-    return this.columnOptions.get(this.view.cols.getPhysicalIndex(visualCol));
+    const col = this.getPhysicalCol(visualCol);
+    return this.columnOptions.get(col) ?? this.definitionOptions.get(col);
+  }
+
+  private physicalOptions(row: number, col: number): readonly string[] | undefined {
+    return this.cellMetaProvider?.(row, col)?.options ?? this.columnOptions.get(col) ?? this.definitionOptions.get(col);
+  }
+
+  /** Resolve a visual cell's live choices using the underlying physical coordinates. */
+  getCellOptions(visualRow: number, visualCol: number): readonly string[] | undefined {
+    const p = this.toPhysical(visualRow, visualCol);
+    return this.physicalOptions(p.row, p.col);
+  }
+
+  private parseEditorInput(row: number, col: number, text: string): CellContent {
+    // An allowed identifier such as "001" must not become a number.
+    return text !== '' && this.getCellOptions(row, col) !== undefined ? text : this.parseInput(text, this.getPhysicalCol(col));
+  }
+
+  private allowedChoice(choices: readonly string[], value: CellValue, col: number): boolean {
+    return value === null || ((!this.engine.allowsFormula(col) || !String(value).startsWith('=')) &&
+      choices.includes(String(value)));
+  }
+
+  private acceptsChoice(row: number, col: number, p: CellAddress, value: CellContent, input?: string): boolean {
+    const choices = this.physicalOptions(p.row, p.col);
+    if (choices === undefined) return true;
+    if (!this.allowedChoice(choices, value, p.col)) {
+      this.validation.recordResult(p.row, p.col, false);
+      const converted = String(value);
+      const raw = input ?? converted;
+      this.emitter.emit('inputreject', {
+        row, col, raw, reason: 'option', ...(raw === converted ? {} : { converted }),
+      });
+      return false;
+    }
+    if (this.validation.isInvalid(p.row, p.col)) {
+      this.validation.recordResult(p.row, p.col, true);
+      return this.isCellEditable(row, col);
+    }
+    return true;
   }
 
   /** Set a custom validator on a (physical) column. */
@@ -1721,6 +2259,7 @@ export class GridController {
 
   /** Compute the drawable sparkline for a (visual) cell at the given size, or null. */
   getCellSparkline(visualRow: number, visualCol: number, width: number, height: number): SparklineShape | null {
+    if (!this.cellSparklines.size || this.isOutputMasked(visualCol)) return null;
     const p = this.toPhysical(visualRow, visualCol);
     const spec = this.cellSparklines.get(`${p.row},${p.col}`);
     if (spec === undefined) {
@@ -1735,27 +2274,14 @@ export class GridController {
    * domain is the numeric min/max of the column over all physical rows.
    */
   getCellVisual(visualRow: number, visualCol: number): CellVisual | null {
-    const pcol = this.view.cols.getPhysicalIndex(visualCol);
-    const rule = this.columnVisualRules.get(pcol);
-    if (rule === undefined) {
-      return null;
-    }
-    let min = Infinity;
-    let max = -Infinity;
-    let any = false;
-    for (let r = 0; r < this.view.rows.length; r++) {
-      const v = this.engine.getValue({ row: r, col: pcol });
-      if (typeof v === 'number' && Number.isFinite(v)) {
-        any = true;
-        if (v < min) min = v;
-        if (v > max) max = v;
-      }
-    }
-    if (!any) {
-      return null;
-    }
-    const value = this.engine.getValue(this.toPhysical(visualRow, visualCol));
-    return computeCellVisual(value as CellValue, min, max, rule);
+    if (!this.columnVisualRules.size || this.isOutputMasked(visualCol)) return null;
+    const col = this.getPhysicalCol(visualCol);
+    const rule = this.columnVisualRules.get(col);
+    if (rule === undefined) return null;
+    const value = this.engine.getValue({ row: this.getPhysicalRow(visualRow), col });
+    if (typeof value !== 'number' || !Number.isFinite(value)) return null;
+    const { min, max } = this.columnStatistics().domain(col);
+    return computeCellVisual(value, min, max, rule);
   }
 
   /** Is the cell (visual coords) currently flagged invalid by validation? */
@@ -1767,9 +2293,11 @@ export class GridController {
   // ── Conditional formatting & search styling ────────────────────────────────
   /** Combined per-cell style: conditional-format rule, overlaid by a search-hit tint. */
   getCellStyle(row: number, col: number): CfStyle | null {
+    if (this.isOutputMasked(col)) return null;
     const p = this.toPhysical(row, col);
-    let style = this.conditionalFormat.styleFor(this.engine.getValue(p) as never);
-    if (this.searchKeys.has(`${row},${col}`)) {
+    const hasRules = this.hasValueRules ??= this.conditionalFormat.getRules().length > 0;
+    let style = hasRules ? this.conditionalFormat.styleFor(this.engine.getValue(p) as CellValue) : null;
+    if (this.searchKeys.size && this.searchKeys.has(`${row},${col}`)) {
       style = { ...(style ?? {}), background: '#fff3a3' };
     }
     // Invalid cells win visually (red tint), overlaying cf/search.
@@ -1802,11 +2330,13 @@ export class GridController {
   }
 
   // ── Editing via undoable commands ─────────────────────────────────────────
-  private parseInput(raw: string): CellContent {
+  private parseInput(value: unknown, physicalCol: number): CellContent {
+    if (typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value))) return value;
+    const raw = value === null || value === undefined ? '' : String(value);
     if (raw === '') {
-      return null;
+      return value === '' ? this.reviewDefs.get(physicalCol)?.emptyValue ?? null : null;
     }
-    if (raw.startsWith('=')) {
+    if (this.textColumns.has(physicalCol) || raw.startsWith('=')) {
       return raw;
     }
     if (raw === 'TRUE' || raw === 'FALSE') {
@@ -1822,11 +2352,16 @@ export class GridController {
   }
 
   private setContentCommand(address: CellAddress, raw: string): Command {
+    return this.setValueCommand(address, this.parseInput(raw, address.col));
+  }
+
+  private setValueCommand(address: CellAddress, next: CellContent): Command {
     const previous = this.engine.getContent(address);
-    const next = this.parseInput(raw);
     const engine = this.engine;
     const make = (value: CellContent, prior: CellContent): Command => ({
       label: `set ${address.row},${address.col}`,
+      get historyCost() { return cellHistoryCost(prior, value); },
+      canApply: () => this.isPhysicalCellEditable(address),
       apply() {
         engine.setContent(address, value);
       },
@@ -1838,65 +2373,103 @@ export class GridController {
   }
 
   /**
-   * Replace grid data from physical (0,0). Data loads are not user edits:
-   * undo history is cleared and no cellcommit event is emitted.
+   * Replace the whole sheet, including cells outside its current dimensions.
+   * resize:false preserves the dimensions and clips the input to them. A load
+   * ends the previous edit session without committing it or creating history.
    */
   setData(
     matrix: ReadonlyArray<ReadonlyArray<string | number | boolean | null>>,
     opts: SetDataOptions = {},
   ): void {
-    const shouldResize = opts.resize ?? true;
-    const nextRows = matrix.length;
-    const nextCols = matrix.reduce((max, row) => Math.max(max, row.length), 0);
-    if (shouldResize) {
-      this.setPhysicalDimensions(nextRows, nextCols, false);
+    this.replaceData(matrix, opts);
+  }
+
+  private replaceData(
+    matrix: readonly (readonly CellContent[])[],
+    opts: SetDataOptions,
+    fields?: (string | null)[],
+  ): void {
+    // A zero-row matrix alone cannot convey the width needed by insertRow.
+    const width = opts.resize === false ? null : matrix.reduce((max, row) => Math.max(max, row.length), fields?.length ?? 0);
+    const editing = this.editState !== null;
+    this.editState = null;
+    // Invalidate work even if there are no cells to write or remap.
+    this.replacement++;
+    this.revision++;
+    this.pasteReview.discard();
+    this.undo.clear();
+    this.cellSparklines.clear();
+    this.searchKeys.clear();
+    this.suppressChangeEvents = true;
+    try {
+      this.validation.clearInvalid();
+      this.comments.clear();
+      this.details.clear();
+      if (this.search.count) this.search.clear();
+    } finally {
+      this.suppressChangeEvents = false;
     }
 
-    const rows = this.rowCount;
-    const cols = this.colCount;
+    this.storage.resetStorage();
+    // Even direct subscribers to the cleared models must never see old values
+    // under the incoming record field names.
+    if (fields) this.bindColumnFields(fields);
+    if (width !== null) this.setPhysicalDimensions(matrix.length, width, false);
+    // The storage is empty. Missing rows, short rows and empty cells require
+    // no writes and must not disturb a new array that spills into those slots.
+    const rows = Math.min(this.rowCount, matrix.length);
     for (let row = 0; row < rows; row++) {
       const source = matrix[row];
+      if (!source) continue;
+      const cols = Math.min(this.colCount, source.length);
       for (let col = 0; col < cols; col++) {
-        const raw = source === undefined || col >= source.length ? '' : loadCellText(source[col]);
-        this.engine.setContent({ row, col }, this.parseInput(raw));
+        const value = this.parseInput(source[col], col);
+        if (value !== null) this.engine.setContent({ row, col }, value);
       }
     }
-    this.undo.clear();
     this.refreshView(false);
+    this.emitter.emit('datareplace', undefined);
+    if (editing) this.emitter.emit('edit', null);
     this.emitter.emit('change', undefined);
   }
 
-  /** Replace grid data from record objects using the provided field order. */
+  /**
+   * Replace grid data in field order. String keys use the current column policies.
+   * Field descriptors also set preserveText before the first record is read.
+   */
   setRecords(
     records: ReadonlyArray<object>,
-    fields: readonly string[],
+    fields: readonly (string | Pick<ColumnDef, 'field' | 'preserveText'>)[],
     opts: SetDataOptions = {},
   ): void {
-    // Learn the field → physical-column mapping so Record-shaped values
-    // (insertRow, summary-row keys) resolve without separate column defs.
-    fields.forEach((field, physicalCol) => {
-      if (field !== '') {
-        this.columnFields.set(field, physicalCol);
+    const bound = opts.resize === false ? fields.slice(0, this.colCount) : fields;
+    const names = bound.map(descriptor =>
+      (typeof descriptor === 'string' ? descriptor : descriptor.field) || null);
+    // Resolve record accessors before replacing the current bindings. A failed
+    // conversion must not expose old data under a new field name.
+    const matrix = records.map(record =>
+      names.map(field => {
+        if (field === null) return null;
+        const value = (record as Record<string, unknown>)[field];
+        if (
+          typeof value === 'string' ||
+          typeof value === 'number' ||
+          typeof value === 'boolean' ||
+          value === null ||
+          value === undefined
+        ) {
+          return value ?? null;
+        }
+        return String(value);
+      }),
+    );
+    bound.forEach((descriptor, physicalCol) => {
+      if (typeof descriptor !== 'string') {
+        if (descriptor.preserveText === true) this.textColumns.add(physicalCol);
+        else this.textColumns.delete(physicalCol);
       }
     });
-    this.setData(
-      records.map((record) =>
-        fields.map((field) => {
-          const value = (record as Record<string, unknown>)[field];
-          if (
-            typeof value === 'string' ||
-            typeof value === 'number' ||
-            typeof value === 'boolean' ||
-            value === null ||
-            value === undefined
-          ) {
-            return value ?? null;
-          }
-          return String(value);
-        }),
-      ),
-      opts,
-    );
+    this.replaceData(matrix, opts, names);
   }
 
   /**
@@ -1932,7 +2505,7 @@ export class GridController {
    * sparklines, detail expansion, merges). `values` seeds the new row: an
    * array maps positionally onto physical columns; a record resolves keys via
    * the `field` mapping learned from {@link applyColumnDefs} / {@link setRecords}
-   * (unknown fields are ignored). Omitted → an empty row.
+   * (unknown and ambiguous fields are ignored). Omitted → an empty row.
    *
    * Undoable as one command. Emits `change` + `rowschange` (never
    * `cellcommit`); sort/filter are re-applied so the view is rebuilt.
@@ -1976,22 +2549,28 @@ export class GridController {
     if (Array.isArray(values)) {
       const limit = Math.min(values.length, this.colCount);
       for (let col = 0; col < limit; col++) {
-        cells[col] = this.parseInput(rawCellText(values[col]));
+        cells[col] = this.parseInput(values[col], col);
       }
       return cells;
     }
     for (const [field, value] of Object.entries(values)) {
       const col = this.columnFields.get(field);
-      if (col !== undefined && validIndex(col, this.colCount)) {
-        cells[col] = this.parseInput(rawCellText(value));
+      if (typeof col === 'number' && validIndex(col, this.colCount)) {
+        cells[col] = this.parseInput(value, col);
       }
     }
     return cells;
   }
 
+  private rowHistoryCost(snapshot: RowSnapshot) {
+    return { cells: snapshot.cells.length, bytes: 64 + 2 * JSON.stringify(snapshot).length };
+  }
+
   private makeInsertRowCommand(index: number, snapshot: RowSnapshot): Command {
+    const grid = this;
     return {
       label: `insert row ${index}`,
+      get historyCost() { return grid.rowHistoryCost(snapshot); },
       apply: () => this.performRowInsert(index, snapshot),
       invert: () => this.makeRemoveRowCommand(index),
     };
@@ -1999,8 +2578,10 @@ export class GridController {
 
   private makeRemoveRowCommand(index: number): Command {
     let captured: RowSnapshot | null = null;
+    const grid = this;
     return {
       label: `remove row ${index}`,
+      get historyCost() { return grid.rowHistoryCost(captured!); },
       apply: () => {
         captured = this.performRowRemove(index);
       },
@@ -2246,48 +2827,357 @@ export class GridController {
     }
   }
 
-  /** Clear the currently selected cells (undoable batch). */
+  /** Every user-initiated batch checks permissions immediately before each write. */
+  private writeBatchCell(
+    row: number, col: number, value: CellContent, changes: CellChange[], input?: string,
+    current?: () => boolean,
+  ): PatchOutcome | undefined {
+    if (!this.isCellEditable(row, col)) return 'rejected';
+    const p = this.toPhysical(row, col);
+    if (current !== undefined) {
+      // Bulk requests aggregate rejections instead of emitting validation
+      // and repaint events for every individual rejected cell.
+      const choices = this.physicalOptions(p.row, p.col);
+      if (!current()) return undefined;
+      if (choices !== undefined && !this.allowedChoice(choices, value, p.col)) return 'rejected';
+    } else if (!this.acceptsChoice(row, col, p, value, input)) return 'rejected';
+    const prev = this.getPhysicalEditText(p.row, p.col);
+    const next = value === null ? '' : String(value);
+    if (prev === next) return 'unchanged';
+    this.undo.execute(this.setValueCommand(p, value));
+    changes.push({
+      row, col, physicalRow: p.row, physicalCol: p.col, prev, next,
+      ...(input !== undefined && input !== next ? { input } : {}),
+    });
+    return 'applied';
+  }
+
+  private finishBatch(source: CellCommitSource, changes: CellChange[]): void {
+    if (changes.length === 0) return;
+    this.emitter.emit('change', undefined);
+    this.emitCellCommit(source, changes);
+  }
+
+  /** Covered cells keep their own data, but only the merge anchor is painted. */
+  private coveredByMerge(row: number, col: number): boolean {
+    const merge = this.getMerge(row, col);
+    return merge !== null && (merge.row !== row || merge.col !== col);
+  }
+
+  private clipboardDisplay(row: number, col: number): string {
+    const p = this.toPhysical(row, col);
+    const display = this.displayLabel(p.col, this.getDisplay(row, col));
+    const convert = this.reviewDefs.get(p.col)?.codec?.toClipboard;
+    return convert && !this.isOutputMasked(col) ? convert(display, p) : display;
+  }
+
+  private displayLabel(physicalCol: number, display: string): string {
+    if (this.columnTypes.get(physicalCol) !== 'bar') return display;
+    const bar = parseBarValue(display);
+    return bar === null ? display : bar.label ?? '';
+  }
+
+  /** Clear the currently selected visible editable cells (undoable batch). */
   deleteSelection(): void {
-    const ranges = this.selection.getState().ranges;
     const changes: CellChange[] = [];
     this.undo.transaction(() => {
-      for (const range of ranges) {
-        forEachCell(range, (addr) => {
-          const p = this.toPhysical(addr.row, addr.col);
-          const prev = this.getPhysicalEditText(p.row, p.col);
-          if (prev !== '') {
-            this.undo.execute(this.setContentCommand(p, ''));
-            // A non-empty cell was just cleared at this physical address.
-            changes.push({ row: addr.row, col: addr.col, physicalRow: p.row, physicalCol: p.col, prev, next: '' });
-          }
+      for (const range of this.selection.getState().ranges) {
+        forEachCell(range, ({ row, col }) => {
+          if (!this.coveredByMerge(row, col)) this.writeBatchCell(row, col, null, changes);
         });
       }
     }, 'delete');
-    this.emitter.emit('change', undefined);
-    this.emitCellCommit('delete', changes);
+    this.finishBatch('delete', changes);
   }
 
-  /** Paste a matrix of text starting at the active cell (undoable batch). */
-  paste(matrix: ReadonlyArray<readonly string[]>): void {
-    const { active } = this.selection.getState();
+  private readonly pasteReview = new PasteReview({
+    revision: () => this.revision + this.reviewVersion + this.validation.rulesRevision,
+    inspect: (draft, signal) => this.inspectPaste(draft, signal),
+    writable: ({ row, col, input, choice }, value) => {
+      const p = this.toPhysical(row, col);
+      const def = this.reviewDefs.get(p.col);
+      // A lookup can change independently of the sheet while a dialog is open.
+      if (def?.codec && input) {
+        const text = this.getColumnFullWidthMode(col) === 'normalize' ? normalizeFullWidth(input) : input;
+        try {
+          const fresh = this.decodePaste(def.codec, text, p, choice);
+          if (fresh.status === 'clear' ? value !== (def.emptyValue ?? null) : fresh.value !== value) return false;
+        } catch {
+          return false;
+        }
+      }
+      const choices = this.physicalOptions(p.row, p.col);
+      return this.editState === null && this.isPhysicalCellEditable(p) && !this.coveredByMerge(row, col) &&
+        (choices === undefined || this.allowedChoice(choices, value, p.col));
+    },
+    commit: rows => {
+      const changes: CellChange[] = [];
+      this.undo.transaction(() => {
+        for (const { draft: { row, col, input }, value } of rows) {
+          const p = this.toPhysical(row, col);
+          const prev = this.getPhysicalEditText(p.row, p.col);
+          this.undo.execute(this.setValueCommand(p, value!));
+          changes.push({ row, col, physicalRow: p.row, physicalCol: p.col, prev, next: String(value ?? ''), input });
+        }
+      }, 'paste');
+      const revision = this.revision + this.reviewVersion + this.validation.rulesRevision;
+      this.finishBatch('paste', changes);
+      return revision;
+    },
+  });
+
+  /** Resolve displayed labels and validate all changes without mutating the sheet. */
+  planPaste(matrix: readonly (readonly string[])[], options: PastePlanOptions = {}): Promise<PastePlan> {
+    const bounds = normalizeRange(this.selection.getSelectionBounds());
+    const start = options.start ?? { row: bounds.top, col: bounds.left };
+    return this.pasteReview.plan(matrix, start, resolveClipboardLimits(options.limits, this.clipboardLimits), options);
+  }
+
+  retryPaste(plan: PastePlan, corrections: readonly PasteCorrection[] = [], signal?: AbortSignal) {
+    return this.pasteReview.retry(plan, corrections, signal);
+  }
+
+  cancelPastePlan(): void {
+    this.pasteReview.cancel();
+  }
+
+  /** One local undo command. External persistence must enforce its own transaction and access checks. */
+  applyPastePlan(plan: PastePlan, options: PasteApplyOptions = {}): PasteResult {
+    return this.pasteReview.apply(plan, options);
+  }
+
+  private decodePaste(codec: CellCodec, text: string, p: CellAddress, choice: Draft['choice']): Proposal {
+    const parsed = codec.parse(text, p);
+    if (parsed.kind === 'choose') {
+      const choices = parsed.choices.map(({ value, label }) => ({ value, label }));
+      const labels = new Set(choices.map(item => item.label));
+      const keys = new Set(choices.map(item => item.value));
+      if (!choices.length || labels.size !== choices.length || keys.size !== choices.length) return { status: 'failed' };
+      const selected = choices.find(item => item.value === choice?.value && item.label === choice.label);
+      return selected ? { status: 'change', value: selected.value } : { status: 'choose', choices };
+    }
+    if (choice) return { status: 'failed' };
+    return parsed.kind === 'value' ? { status: 'change', value: parsed.value } : { status: parsed.kind };
+  }
+
+  private async inspectPaste({ row, col, input, choice }: Draft, signal: AbortSignal): Promise<Proposal> {
+    if (!validIndex(row, this.getRowCount()) || !validIndex(col, this.getColCount())) return { status: 'outside' };
+    const p = this.toPhysical(row, col);
+    if (!this.isPhysicalCellEditable(p) || this.coveredByMerge(row, col)) return { status: 'protected' };
+    const def = this.reviewDefs.get(p.col);
+    const before = this.engine.getContent(p);
+    const explicitBlank = input === '' && before === null && def?.emptyValue !== undefined;
+    if (!explicitBlank && this.matchesDisplay(row, col, input) && !choice) return { status: 'same' };
+    if (this.engine.allowsFormula(p.col) && typeof before === 'string' && before.startsWith('=')) {
+      return { status: 'protected' };
+    }
+    const mode = this.getColumnFullWidthMode(col);
+    if (mode === 'reject' && hasFullWidthNumeric(input)) return { status: 'invalid' };
+    const text = mode === 'normalize' ? normalizeFullWidth(input) : input;
+    const options = this.inputOptionsFor(col);
+    if (options?.maxLength !== undefined && text.length > options.maxLength) return { status: 'invalid' };
+    let value: CellValue | undefined;
+    let clear = text === '';
+    if (!clear && def?.codec) {
+      const parsed = this.decodePaste(def.codec, text, p, choice);
+      if (parsed.status === 'clear') clear = true;
+      else if (parsed.status === 'change') value = parsed.value;
+      else return parsed;
+    } else if (!clear) value = this.parseDisplayedPaste(row, col, input, false);
+    if (clear) value = def?.emptyValue ?? null;
+    if (value === undefined || (this.engine.allowsFormula(p.col) && typeof value === 'string' && value.startsWith('=')) ||
+        (typeof value === 'number' && !Number.isFinite(value)) ||
+        (this.getColumnType(col) === 'number' && !clear && typeof value !== 'number')) return { status: 'invalid' };
+    if (value === before || def?.codec?.equals?.(before, value)) return { status: 'same' };
+    const choices = this.physicalOptions(p.row, p.col);
+    if (choices && !this.allowedChoice(choices, value, p.col)) return { status: 'invalid' };
+    const rule = this.validation.getValidator(p.row, p.col);
+    if (rule && !await rule(value)) return { status: 'invalid' };
+    if (def?.review && !await def.review.validate(value, p, signal)) {
+      return def.review.mode === 'warn' ? { status: 'warning', value } : { status: 'invalid' };
+    }
+    return { status: clear ? 'clear' : 'change', value };
+  }
+
+  /** A rejected input is distinct from a deliberate clear (null). */
+  private parseDisplayedPaste(row: number, col: number, raw: string, notify = true): CellContent | undefined {
+    const p = this.toPhysical(row, col);
+    const parser = this.pasteParsers.get(p.col) ?? this.pasteParsersFromDefs.get(p.col);
+    const fullWidth = this.getColumnFullWidthMode(col);
+    if (fullWidth === 'reject' && hasFullWidthNumeric(raw)) {
+      if (notify) this.emitter.emit('inputreject', { row, col, raw, reason: 'fullwidth' });
+      return undefined;
+    }
+    const text = fullWidth === 'normalize' ? normalizeFullWidth(raw) : raw;
+    const options = this.inputOptionsFor(col);
+    let value: CellContent = text;
+    if (parser !== undefined) {
+      value = parser(text, { row, col, physicalRow: p.row, physicalCol: p.col });
+    } else if (text !== '') {
+      if (options?.maxLength !== undefined && text.length > options.maxLength) {
+        value = null;
+      } else if (options?.commitTransform !== undefined) {
+        value = options.commitTransform(text);
+      }
+    }
+    // Never evaluate a formula obtained from untrusted displayed text.
+    if (value === null || (this.engine.allowsFormula(p.col) && typeof value === 'string' && value.startsWith('='))) {
+      if (notify) this.emitter.emit('inputreject', { row, col, raw, reason: 'transform' });
+      return undefined;
+    }
+    if (value === '') return null;
+    if (parser !== undefined || this.columnTypes.get(p.col) === 'text') return value;
+    return this.parseEditorInput(row, col, String(value));
+  }
+
+  /**
+   * Paste at the selection's top left (active cell for legacy edit mode).
+   * Compare against the original view first: an earlier write can change a
+   * later formula result. Matching displays preserve both formulas and precision.
+   */
+  paste(
+    matrix: ReadonlyArray<readonly string[]>,
+    mode: ClipboardMode = this.clipboardMode,
+    limits?: ClipboardLimits,
+  ): void {
+    const resolved = resolveClipboardLimits(limits, this.clipboardLimits);
+    new ClipboardBudget(resolved).checkMatrix(matrix);
+    const converted = new ClipboardBudget(resolved);
+    const { active, ranges } = this.selection.getState();
+    const bounds = normalizeRange(this.selection.getSelectionBounds());
+    const start = mode === 'edit' ? active : { row: bounds.top, col: bounds.left };
+    const pending: { row: number; col: number; value: CellContent; text: string }[] = [];
+    matrix.forEach((line, r) => {
+      line.forEach((text, c) => {
+        const row = start.row + r;
+        const col = start.col + c;
+        if (!this.isCellEditable(row, col)) return;
+        if (mode === 'display') {
+          if (this.coveredByMerge(row, col) || (ranges.length > 1 && !this.selection.isSelected({ row, col }))) return;
+          if (this.matchesDisplay(row, col, text)) return;
+        }
+        const value = mode === 'edit' ? this.parseEditorInput(row, col, text) : this.parseDisplayedPaste(row, col, text);
+        if (value !== undefined) {
+          converted.add(r, c, value === null ? '' : String(value));
+          pending.push({ row, col, value, text });
+        }
+      });
+    });
     const changes: CellChange[] = [];
     this.undo.transaction(() => {
-      matrix.forEach((line, r) => {
-        line.forEach((text, c) => {
-          const row = active.row + r;
-          const col = active.col + c;
-          if (row < this.getRowCount() && col < this.getColCount()) {
-            const p = this.toPhysical(row, col);
-            const prev = this.getPhysicalEditText(p.row, p.col);
-            this.undo.execute(this.setContentCommand(p, text));
-            const change = this.cellChange(row, col, prev, this.getPhysicalEditText(p.row, p.col));
-            if (change !== null) changes.push(change);
-          }
-        });
-      });
+      for (const { row, col, value, text } of pending) this.writeBatchCell(row, col, value, changes, text);
     }, 'paste');
-    this.emitter.emit('change', undefined);
-    this.emitCellCommit('paste', changes);
+    this.finishBatch('paste', changes);
+  }
+
+  private matchesDisplay(row: number, col: number, text: string): boolean {
+    const display = this.clipboardDisplay(row, col);
+    return text === display || text === protectClipboardText(display);
+  }
+
+  private applyPatch(
+    { row, col, text }: CellPatch, mode: ClipboardMode, changes: CellChange[], current: () => boolean,
+  ): PatchOutcome | undefined {
+    if (!this.isCellEditable(row, col) || this.coveredByMerge(row, col)) return 'rejected';
+    const value = mode === 'edit' ? this.parseEditorInput(row, col, text) : this.parseDisplayedPaste(row, col, text, false);
+    if (!current()) return undefined;
+    if (value === undefined) return 'rejected';
+    return this.writeBatchCell(row, col, value, changes, text, current);
+  }
+
+  /**
+   * Apply sparse changes in time- and size-bounded chunks. The first patch at
+   * a coordinate wins. Each changed chunk emits one cellcommit (source patch)
+   * and forms one undo entry when history is enabled. The caller owns persistence.
+   *
+   * A changed view or an intervening write stops the request with status stale.
+   * Cancellation or failure leaves earlier writes in place. Check the result's
+   * applied and remaining counts before deciding how to resume. If a converter
+   * itself replaces the sheet, the superseded chunk is not sent to persistence.
+   */
+  async applyCellPatches(patches: readonly CellPatch[], options: CellPatchOptions = {}): Promise<CellPatchResult> {
+    const total = patches.length;
+    const counts = { total, applied: 0, rejected: 0, unchanged: 0, remaining: total, chunks: 0 };
+    const finish = (status: CellPatchStatus, error?: unknown): CellPatchResult => {
+      if (this.metrics) {
+        this.metrics.record('applied', counts.applied);
+        this.metrics.record('rejected', counts.rejected);
+        this.metrics.record('remaining', counts.remaining);
+        if (status === 'stale') this.metrics.record('conflict');
+      }
+      return {
+        ...counts, status, partial: counts.applied > 0 && counts.remaining > 0,
+        ...(status === 'failed' ? { error } : {}),
+      };
+    };
+    const { mode = this.clipboardMode, signal, yieldToHost = yieldToBrowser, onProgress } = options;
+    let expected = this.revision;
+    const stopped = () => signal?.aborted ? 'aborted' : this.revision !== expected ? 'stale' : null;
+    const current = () => stopped() === null;
+    try {
+      const { maxCells, chunkSize, timeBudgetMs } = resolvePatchLimits(options, this.patchLimits);
+      if (total > Math.min(maxCells, this.patchLimits.maxCells)) return finish('limit');
+      if (signal?.aborted) return finish('aborted');
+
+      // Copy inputs before yielding. A revision check freezes the visual mapping
+      // without allocating a copy of every row or column in a sparse sheet.
+      const work = new PatchBuffer(patches, total, this.getRowCount(), this.getColCount());
+      let deadline = performance.now() + timeBudgetMs;
+      // Compare every display before the first write, because an earlier
+      // chunk may change a formula whose original display is being pasted.
+      for (let i = 0; i < total; i++) {
+        const stop = stopped();
+        if (stop) return finish(stop);
+        const patch = work.read(i);
+        const { row, col, text } = patch;
+        if (work.duplicate(i, patch) || !this.isCellEditable(row, col) || this.coveredByMerge(row, col)) {
+          work.skip(i, 'rejected');
+        } else if (mode === 'display' && this.matchesDisplay(row, col, text)) {
+          work.skip(i, 'unchanged');
+        }
+        if (performance.now() >= deadline) {
+          await yieldToHost();
+          deadline = performance.now() + timeBudgetMs;
+        }
+      }
+
+      work.finishInspection();
+      let index = 0;
+      while (index < total) {
+        const start = index;
+        const changes: CellChange[] = [];
+        deadline = performance.now() + timeBudgetMs;
+        try {
+          this.undo.transaction(() => {
+            while (index < total && index - start < chunkSize && current()) {
+              const outcome = work.skipped(index) ?? this.applyPatch(work.read(index), mode, changes, current);
+              if (outcome === undefined) break;
+              if (outcome === 'applied') expected++; // exactly one engine write
+              counts[outcome]++;
+              counts.remaining--;
+              index++;
+              if (performance.now() >= deadline) break;
+            }
+          }, 'patch');
+        } finally {
+          if (index > start) {
+            counts.chunks++;
+            // A callback may replace the sheet or its mappings during conversion.
+            // Do not publish obsolete physical addresses against the new data.
+            if (this.revision === expected) this.finishBatch('patch', changes);
+            onProgress?.({ ...counts });
+          }
+        }
+        if (index < total) {
+          const stop = stopped();
+          if (stop) return finish(stop);
+          await yieldToHost();
+        }
+      }
+      return finish('completed');
+    } catch (error) {
+      return finish('failed', error);
+    }
   }
 
   /**
@@ -2317,6 +3207,7 @@ export class GridController {
       const produced = fillRegion(seed, direction, count);
       const baseRow = direction === 'down' ? b.bottom + 1 : b.top - count;
       const changes = this.writeBlock(produced, baseRow, b.left);
+      if (changes.length === 0) return;
       if (direction === 'down') {
         this.selection.setActive({ row: b.top, col: b.left });
         this.selection.extendTo({ row: b.bottom + count, col: b.right });
@@ -2332,6 +3223,7 @@ export class GridController {
       const produced = fillRegion(seed, direction, count);
       const baseCol = direction === 'right' ? b.right + 1 : b.left - count;
       const changes = this.writeBlock(produced, b.top, baseCol);
+      if (changes.length === 0) return;
       if (direction === 'right') {
         this.selection.setActive({ row: b.top, col: b.left });
         this.selection.extendTo({ row: b.bottom, col: b.right + count });
@@ -2357,61 +3249,74 @@ export class GridController {
   }
 
   private writeBlock(block: readonly (readonly CellValue[])[], baseRow: number, baseCol: number): CellChange[] {
-    const toRaw = (v: CellValue): string =>
-      v === null ? '' : typeof v === 'boolean' ? (v ? 'TRUE' : 'FALSE') : String(v);
     const changes: CellChange[] = [];
     this.undo.transaction(() => {
       block.forEach((line, r) => {
-        line.forEach((value, c) => {
-          const row = baseRow + r;
-          const col = baseCol + c;
-          // fillTo only ever produces non-negative bases, so only the upper
-          // grid bound can be exceeded.
-          if (row < this.getRowCount() && col < this.getColCount()) {
-            const p = this.toPhysical(row, col);
-            const prev = this.getPhysicalEditText(p.row, p.col);
-            this.undo.execute(this.setContentCommand(p, toRaw(value)));
-            const change = this.cellChange(row, col, prev, this.getPhysicalEditText(p.row, p.col));
-            if (change !== null) changes.push(change);
-          }
-        });
+        line.forEach((value, c) => this.writeBatchCell(baseRow + r, baseCol + c, value, changes));
       });
     }, 'fill');
     return changes;
   }
 
-  /** Extract the selection bounding box as a matrix of edit text (for copy). */
-  copySelection(): string[][] {
+  /**
+   * Copy visible formatted text, including display overrides, by default.
+   * This returns unescaped cells. The React grid protects formula-like labels
+   * when writing TSV. Use edit for trusted original text and formulas.
+   */
+  copySelection(
+    mode: ClipboardMode = this.clipboardMode, limits?: ClipboardLimits, operation?: 'copy' | 'cut',
+  ): string[][] {
+    if (this.getRowCount() === 0 || this.getColCount() === 0) return [];
+    const budget = new ClipboardBudget(resolveClipboardLimits(limits, this.clipboardLimits));
     const bounds = normalizeRange(this.selection.getSelectionBounds());
+    budget.checkRange(bounds.bottom - bounds.top + 1, bounds.right - bounds.left + 1);
     const out: string[][] = [];
     for (let row = bounds.top; row <= bounds.bottom; row++) {
       const line: string[] = [];
       for (let col = bounds.left; col <= bounds.right; col++) {
-        line.push(this.getEditText(row, col));
+        const skip = !this.selection.isSelected({ row, col }) || (mode === 'display' && this.coveredByMerge(row, col));
+        const value = skip ? '' : this.copyCell(row, col, mode, operation);
+        line.push(budget.add(row - bounds.top, col - bounds.left, value));
       }
       out.push(line);
     }
     return out;
   }
 
-  undoLast(): void {
-    // Snapshotting the whole grid is O(rows×cols); only pay it when someone listens.
-    const before = this.emitter.listenerCount('cellcommit') > 0 ? this.captureContent() : null;
-    if (this.undo.undo()) {
-      this.emitter.emit('change', undefined);
-      if (before !== null) {
-        this.emitCellCommit('undo', this.diffContent(before));
-      }
+  private copyCell(row: number, col: number, mode: ClipboardMode, operation?: 'copy' | 'cut'): string {
+    const policy = this.policies.get(this.getPhysicalCol(col));
+    if (policy === 'deny' || policy === 'noCopy' ||
+        (operation === 'cut' && this.restrictsClipboard(col))) {
+      throw new ClipboardPolicyError();
     }
+    if (mode === 'display') return this.clipboardDisplay(row, col);
+    if (policy === undefined || policy === 'formula') return this.getEditText(row, col);
+    const value = policy === 'plainValue' ? String(this.getValue(row, col) ?? '') : this.clipboardDisplay(row, col);
+    // An edit-mode serialization normally trusts formulas. Keep protection
+    // on columns explicitly restricted to labels or computed scalars.
+    return operation ? protectClipboardText(value) : value;
   }
-  redoLast(): void {
-    const before = this.emitter.listenerCount('cellcommit') > 0 ? this.captureContent() : null;
-    if (this.undo.redo()) {
-      this.emitter.emit('change', undefined);
-      if (before !== null) {
-        this.emitCellCommit('redo', this.diffContent(before));
-      }
+
+  private replayHistory(source: 'undo' | 'redo'): void {
+    const previous = this.recording;
+    const cells = this.emitter.listenerCount('cellcommit') > 0 ? new Map<string, HistoryCell>() : null;
+    this.recording = cells;
+    try {
+      if (!this.undo[source]()) return;
+    } finally {
+      this.recording = previous;
     }
+    const changes = cells === null ? [] : this.historyChanges(cells);
+    this.emitter.emit('change', undefined);
+    this.emitCellCommit(source, changes);
+  }
+
+  undoLast(): void {
+    this.replayHistory('undo');
+  }
+
+  redoLast(): void {
+    this.replayHistory('redo');
   }
 
   // ── Edit lifecycle ────────────────────────────────────────────────────────
@@ -2432,26 +3337,32 @@ export class GridController {
   }
 
   updateDraft(draft: string): void {
-    if (this.editState !== null) {
+    const edit = this.editState;
+    if (edit !== null) {
       // Normalize full-width digits before column sanitizers run so a time
       // column's draft filter sees `9:30`, not `９：３０` (which it would strip).
       const normalized =
-        this.getColumnFullWidthMode(this.editState.col) === 'normalize' ? normalizeFullWidth(draft) : draft;
-      const options = this.inputOptionsFor(this.editState.col);
-      let next = options?.sanitizeDraft?.(normalized, this.editState.draft) ?? normalized;
+        this.getColumnFullWidthMode(edit.col) === 'normalize' ? normalizeFullWidth(draft) : draft;
+      const options = this.inputOptionsFor(edit.col);
+      let next = options?.sanitizeDraft?.(normalized, edit.draft) ?? normalized;
       if (options?.maxLength !== undefined && next.length > options.maxLength) {
         next = next.slice(0, options.maxLength);
       }
-      this.editState = { ...this.editState, draft: next };
+      if (this.editState === edit) this.editState = { ...edit, draft: next };
     }
   }
 
   commitEdit(): void {
-    if (this.editState === null) {
+    const edit = this.editState;
+    if (edit === null) return;
+    const replacement = this.replacement;
+    const { row, col } = edit;
+    if (!this.isCellEditable(row, col)) {
+      this.cancelEdit();
       return;
     }
-    const { row, col } = this.editState;
-    let draft = this.editState.draft;
+    if (this.editState !== edit) return;
+    let draft = edit.draft;
     const fullWidthMode = this.getColumnFullWidthMode(col);
     if (fullWidthMode !== 'off' && hasFullWidthNumeric(draft)) {
       if (fullWidthMode === 'reject') {
@@ -2464,21 +3375,35 @@ export class GridController {
     }
     const options = this.inputOptionsFor(col);
     const transformed = options?.commitTransform === undefined ? draft : options.commitTransform(draft);
+    // User hooks can synchronously replace the records, even at the same address.
+    if (this.editState !== edit) return;
     this.editState = null;
+    if (!this.isCellEditable(row, col) || this.replacement !== replacement) {
+      this.emitter.emit('edit', null);
+      return;
+    }
     if (transformed !== null) {
       const p = this.toPhysical(row, col);
+      const value = this.parseEditorInput(row, col, transformed);
+      if (!this.acceptsChoice(row, col, p, value, draft) || this.replacement !== replacement) {
+        this.emitter.emit('edit', null);
+        return;
+      }
       const prev = this.getPhysicalEditText(p.row, p.col);
-      this.undo.execute(this.setContentCommand(p, transformed));
+      this.undo.execute(this.setValueCommand(p, value));
       const next = this.getPhysicalEditText(p.row, p.col);
       this.emitter.emit('change', undefined);
-      const change = this.cellChange(row, col, prev, next);
-      this.emitCellCommit('edit', change === null ? [] : [change]);
-      // Validate the committed value against the column/cell validator (if any).
-      void this.validation.validate(p.row, p.col, this.parseInput(transformed) as CellValue).then((ok) => {
-        if (!ok) {
+      if (this.replacement === replacement) {
+        const change = this.cellChange(row, col, prev, next);
+        if (change !== null && draft !== next) change.input = draft;
+        this.emitCellCommit('edit', change === null ? [] : [change]);
+      }
+      // A commit listener may have loaded another sheet before validation starts.
+      if (this.replacement === replacement) {
+        void this.validation.validate(p.row, p.col, value, () => {
           this.emitter.emit('inputreject', { row, col, raw: transformed, reason: 'validator' });
-        }
-      });
+        });
+      }
     } else if (draft !== '') {
       // A transform refusing non-empty input is a rejection; an empty draft
       // through a null transform is an intentional no-op (e.g. blank time).
@@ -2498,13 +3423,15 @@ export class GridController {
   // ── Sizing (visual index → physical, then refresh visible sizes) ───────────
   resizeRow(row: number, height: number): void {
     this.rowSizes.setSize(this.view.rows.getPhysicalIndex(row), height);
-    this.rebuildViewSizes();
+    this.rebuildRowSizes();
     this.emitter.emit('change', undefined);
     this.emitViewState();
   }
   resizeCol(col: number, width: number): void {
-    this.colSizes.setSize(this.view.cols.getPhysicalIndex(col), width);
-    this.rebuildViewSizes();
+    const physicalCol = this.view.cols.getPhysicalIndex(col);
+    this.colSizes.setSize(physicalCol, width);
+    this.definitionWidths.delete(physicalCol);
+    this.rebuildColumnSizes();
     this.emitter.emit('change', undefined);
     this.emitViewState();
   }
@@ -2515,17 +3442,25 @@ export class GridController {
       return;
     }
     this.colSizes.setSize(physicalCol, width);
-    this.rebuildViewSizes();
+    this.definitionWidths.delete(physicalCol);
+    this.rebuildColumnSizes();
     this.emitter.emit('change', undefined);
     this.emitViewState();
   }
 
-  /** Reset every customized physical column width to the controller default. */
-  resetColumnWidths(): void {
-    for (const col of this.colSizes.getOverrides().keys()) {
-      this.colSizes.resetSize(col);
+  /** Return a physical column, or all columns when omitted, to automatic sizing. */
+  resetColumnWidths(physicalCol?: number): void {
+    if (physicalCol !== undefined) {
+      if (!validIndex(physicalCol, this.colCount)) return;
+      this.definitionWidths.delete(physicalCol);
+      this.colSizes.resetSize(physicalCol);
+    } else {
+      this.definitionWidths.clear();
+      for (const col of this.colSizes.getOverrides().keys()) {
+        this.colSizes.resetSize(col);
+      }
     }
-    this.rebuildViewSizes();
+    this.rebuildColumnSizes();
     this.emitter.emit('change', undefined);
     this.emitViewState();
   }
@@ -2533,42 +3468,49 @@ export class GridController {
   /**
    * Opt-in, wrap-aware row auto-sizing: for each targeted row, wrap the display
    * text of every wrap-enabled column to its current width and set the row
-   * height to fit the tallest wrapped block (clamped to `minHeight`). No-op
-   * when no column has wrapping enabled. One change event for the whole batch.
+   * height to fit the tallest wrapped or padded block (clamped to `minHeight`).
+   * Supply the active theme to inherit insets. One change event for the batch.
    */
   autoSizeRows(options: AutoSizeRowsOptions): void {
-    const wrapCols: number[] = [];
+    const theme = options.theme ?? defaultTheme;
+    checkCellLayout(theme);
+    const candidates: number[] = [];
     for (let col = 0; col < this.getColCount(); col++) {
-      if (this.getColumnWrap(col)) {
-        wrapCols.push(col);
+      if (this.getColumnWrap(col) || this.getColumnTextLayout(col, theme) || this.cellMetaProvider) {
+        candidates.push(col);
       }
     }
-    if (wrapCols.length === 0) {
-      return;
-    }
-    const paddingX = options.paddingX ?? 6;
+    if (candidates.length === 0) return;
+    const paddingX = options.paddingX ?? theme.cellPaddingX;
     const paddingY = options.paddingY ?? 6;
-    const minHeight = options.minHeight ?? this.defaultRowHeight;
-    const rows =
-      options.rows ?? Array.from({ length: this.getRowCount() }, (_, i) => i);
+    const minHeight = options.minHeight ?? this.effectiveRowHeight;
+    const rows = options.rows ?? Array.from({ length: this.getRowCount() }, (_, i) => i);
     for (const row of rows) {
       let height = minHeight;
-      for (const col of wrapCols) {
+      let sized = false;
+      for (const col of candidates) {
+        const merge = this.getMerge(row, col);
+        if (merge && (merge.row !== row || merge.col !== col)) continue;
+        const meta = this.getCellMeta(row, col);
+        const layout = this.getCellTextLayout(row, col, theme, meta);
+        const wrap = this.getColumnWrap(col);
+        if (!wrap && !layout) continue;
+        sized = true;
         const text = this.getDisplay(row, col);
-        if (text === '') {
-          continue;
-        }
-        const wrapWidth = Math.max(1, this.getColumnWidth(col) - paddingX * 2);
-        const candidate = autoRowHeight(text, wrapWidth, options.font, options.lineHeight, options.measure, {
-          padding: paddingY,
-        });
-        if (candidate > height) {
-          height = candidate;
-        }
+        if (!text && !layout) continue;
+        const width = merge ? spanSize(this.viewColSizes, col, merge.colspan) : this.getColumnWidth(col);
+        const remaining = merge ? spanSize(this.viewRowSizes, row, merge.rowspan) - this.getRowHeight(row) : 0;
+        const wrapWidth = Math.max(1, width - (layout ? layout.left + layout.right : paddingX * 2));
+        const padding = layout ? layout.top + layout.bottom : paddingY;
+        const font = meta?.fontWeight === 'bold' ? 'bold ' + options.font : options.font;
+        const block = wrap
+          ? autoRowHeight(text, wrapWidth, font, options.lineHeight, options.measure, { padding })
+          : options.lineHeight + padding;
+        height = Math.max(height, Math.ceil(block - remaining));
       }
-      this.rowSizes.setSize(this.view.rows.getPhysicalIndex(row), height);
+      if (sized) this.rowSizes.setSize(this.view.rows.getPhysicalIndex(row), height);
     }
-    this.rebuildViewSizes();
+    this.rebuildRowSizes();
     this.emitter.emit('change', undefined);
     this.emitViewState();
   }
