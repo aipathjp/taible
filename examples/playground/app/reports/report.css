@@ -1,0 +1,47 @@
+.reports { min-height: 100vh; overflow-wrap: anywhere; font: 15px/1.55 system-ui, sans-serif }
+.reports article { max-width: 1070px; margin: auto; padding: clamp(12px, 3vw, 38px) }
+.reports h1, .reports h2, .reports p { margin: 0 0 .55em }
+.reports p { font-size: 14px; opacity: .9 }
+.reports h1 { font-size: clamp(23px, 3vw, 32px); letter-spacing: .03em }
+.reports article > header, .report-tools, .report-tools label { display: flex; align-items: center; flex-wrap: wrap; gap: 10px }
+.reports article > header { justify-content: space-between; border-bottom: 1px solid color-mix(in srgb, currentColor 22%, transparent); padding-bottom: 12px }
+.report-tools { font-size: 14px; margin-block: 12px }
+.report-tools label { gap: 6px; min-height: 34px; cursor: pointer }
+.report-tools input[type=checkbox] { width: 18px; height: 18px; margin: 0; accent-color: #185cb1 }
+.report-tools :is(button,select), .report-note textarea {
+  box-sizing: border-box; max-width: 100%; font: inherit; color: inherit; background: transparent;
+  border: 1px solid color-mix(in srgb, currentColor 32%, transparent); border-radius: 6px; padding: 7px 11px
+}
+.report-tools :is(button,select):enabled { cursor: pointer }
+.report-tools button:disabled { opacity: .55 }
+.report-tools .main-action { background: #1858a1; color: white; margin-left: auto; border-color: #1858a1 }
+.report-tools .main-action:hover { background: #123d72 }
+.report-display { margin-top: 18px }
+.report-note, .reports dialog { background: Canvas; color: CanvasText; border: 1px solid #8a99ab; border-radius: 8px; padding: 12px }
+.report-note { font: 14px/1.38 system-ui, sans-serif; text-align: left; box-sizing: border-box; width: 265px;
+  max-width: 100%; max-height: var(--tb-overlay-height); display: flex; flex-direction: column; gap: 6px; padding: 7px }
+.report-note label { display: flex; flex-direction: column; min-height: 62px; gap: 3px }
+.report-note textarea { display: block; width: 100%; min-height: 38px; resize: vertical; padding: 4px }
+.report-note .report-tools { margin: 0; display: grid; grid-template-columns: 1fr 1fr; gap: 4px; flex: none; background: Canvas }
+.report-note .report-tools button { margin: 0; padding: 6px 2px }
+.reports dialog { width: min(340px, 80vw); padding: 24px }
+.reports dialog::backdrop { background: #0518317d }
+.reports dialog strong { font-size: 24px; font-variant-numeric: tabular-nums }
+.report-extras { display: flex; align-items: baseline; flex-wrap: wrap; gap: .5em 1.5em }
+.report-extras details { flex-grow: 1; min-width: 0 }
+.report-extras details[open] { flex-basis: 100% }
+.report-extras summary { cursor: pointer; padding-block: 5px; font-size: 14px; font-weight: 600 }
+.report-extras fieldset { min-width: 0; margin: .6em 0; padding: 10px; border: 1px solid color-mix(in srgb,currentColor 20%,transparent); border-radius: 6px }
+.report-extras .report-tools { margin-block: .3em }
+.report-preview > div { overflow: auto; max-height: 58vh; background: white; color: #182638; padding: 12px }
+.report-preview table { border-collapse: collapse; width: 100%; min-width: 625px; font-size: 13px; margin-block: 8px 20px }
+.report-preview :is(th,td) { border: 1px solid #a5b0c2; padding: 4px }
+.report-preview caption { text-align: left; padding-block: 6px; font-weight: 600 }
+.report-preview :is(th,tfoot) { background: #edf4fb }
+.report-preview ins { color: #005590; font-weight: 700 }
+.report-context { margin-block-start: 8px !important }
+@media print {
+  .reports article > :not(.report-display) { display: none !important }
+  .reports article { padding: 0 }
+  .reports .report-display { zoom: 1 !important }
+}

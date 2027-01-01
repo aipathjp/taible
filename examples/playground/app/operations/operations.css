@@ -1,0 +1,93 @@
+.operations {
+  --muted: color-mix(in srgb, var(--ink) 74%, var(--paper));
+  --tint: color-mix(in srgb, var(--accent) 6%, var(--paper));
+  min-height: 100vh;
+  background: var(--paper);
+  color: var(--ink);
+  font: 14px/1.55 system-ui, sans-serif;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.ops-workspace { max-width: 1240px; margin: auto; padding: clamp(14px, 3vw, 42px) clamp(10px, 3vw, 36px) }
+.ops-heading, .ops-tools, .ops-tools > div, .ops-transfer > div, .ops-dialog footer {
+  display: flex; gap: 8px; flex-wrap: wrap; align-items: center;
+}
+.ops-heading, .ops-tools { justify-content: space-between; gap: 14px }
+.ops-heading { margin-bottom: 22px }
+.ops-heading h1 { font-size: clamp(22px, 3vw, 30px); line-height: 1.3; margin: 0; letter-spacing: .02em }
+.ops-heading p { margin: 5px 0 0; color: var(--muted) }
+.operations :is(.ops-heading,.ops-tools,.ops-dialog,.ops-transfer) :is(button,input,select,textarea) {
+  box-sizing: border-box; font: inherit; min-width: 0; color: inherit; background: var(--paper);
+  border: 1px solid var(--line); border-radius: var(--curve); padding: 6px 10px; min-height: 36px;
+}
+.operations :is(.ops-heading,.ops-tools,.ops-dialog,.ops-transfer) button {
+  display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+  font-weight: 550; cursor: pointer;
+}
+.operations :is(.ops-tools,.ops-dialog,.ops-transfer) :disabled { opacity: .56; cursor: default }
+.operations :is(.ops-heading,.ops-tools,.ops-dialog,.ops-transfer) button:enabled:is(:hover,[aria-expanded=true]) {
+  background: var(--tint); color: var(--accent); border-color: var(--accent);
+}
+.operations :is(.ops-heading,.ops-dialog) button.ops-primary {
+  color: var(--paper); background: var(--accent); border-color: var(--accent); padding: 8px 16px;
+}
+.operations .ops-dialog button.ops-danger { background: #ba292b; border-color: #ba292b; color: white }
+.operations :is(.ops-heading,.ops-tools,.ops-dialog,.ops-transfer) :focus-visible {
+  outline: 2px solid var(--accent); outline-offset: 2px;
+}
+.ops-totals {
+  display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px;
+  margin: 22px 0; padding: 16px 0; border-block: 1px solid var(--line);
+}
+.ops-totals dt { color: var(--muted); font-size: 13px }
+.ops-totals dd { font-size: clamp(17px, 2.1vw, 24px); font-weight: 650; line-height: 1.45; margin: 2px 0 0 }
+.ops-totals dd span { font-size: 14px; color: var(--muted); font-weight: normal }
+.ops-totals div:last-child dd { color: var(--accent) }
+.ops-window { gap: 8px; margin-bottom: 12px }
+.ops-window span { font-variant-numeric: tabular-nums; color: var(--muted) }
+.ops-workspace:has([data-table-id=projects][hidden]) .ops-window { visibility: hidden }
+.ops-tools label { min-width: 0; display: flex; align-items: center; gap: 6px }
+.ops-tools > div:first-child { gap: 14px }
+.ops-note { margin: 12px 0 18px; color: var(--muted); font-size: 13px }
+.ops-transfer { margin-top: 14px; padding: 14px; background: var(--tint); border-radius: var(--curve) }
+.ops-transfer textarea { display: block; width: 100%; margin: 6px 0; resize: vertical }
+.ops-dialog {
+  width: min(420px, 84vw); box-sizing: border-box; padding: clamp(14px, 4vw, 24px);
+  color: var(--ink); background: var(--paper); border: 1px solid var(--line); border-radius: var(--curve);
+}
+.ops-dialog::backdrop { background: #03142478 }
+.ops-dialog h2 { margin: 0 0 14px; font-size: 20px }
+.ops-dialog fieldset { display: grid; gap: 12px; min-width: 0; padding: 0; margin: 0; border: 0 }
+.ops-dialog fieldset > div { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px }
+.operations .ops-dialog fieldset:disabled { opacity: 1 }
+.operations .ops-dialog fieldset:disabled :is(input,select) { opacity: 1; color: inherit; -webkit-text-fill-color: currentColor; background: var(--tint) }
+.ops-dialog label { display: grid; gap: 5px; min-width: 0 }
+.ops-dialog footer { margin-top: 22px; justify-content: flex-end }
+@media (max-width: 680px) {
+  .ops-heading { gap: 6px; margin-bottom: 14px }
+  .ops-heading > div { display: contents }
+  .ops-heading p { order: 1; width: 100%; margin: 0 }
+  .operations .ops-heading button.ops-primary { font-size: 13px; padding: 6px 8px; gap: 4px }
+  .ops-totals { grid-template-columns: repeat(2, 1fr); margin: 14px 0; padding: 10px 0 }
+  .ops-tools { font-size: 13px; gap: 8px }
+  .ops-tools > div:first-child { gap: 8px }
+  .ops-tools label { flex: 1 }
+  .ops-tools > div { width: 100% }
+  .ops-tools select { flex: 1 }
+  .ops-window > div:last-child { gap: 4px; justify-content: space-between }
+  .ops-tools:not(.ops-window) > div:last-child button { flex: 1 0 28% }
+  .ops-tools:not(.ops-window) > div:last-child button.ops-reset { flex-basis: 54% }
+  .ops-tools:not(.ops-window) > div:last-child button:last-child { flex-basis: 36% }
+  .operations .ops-tools :is(button,select) { padding-inline: 7px; min-height: 38px }
+  .ops-note { margin-bottom: 12px }
+}
+@media (max-width: 420px) {
+  .ops-dialog fieldset > div:last-of-type { grid-template-columns: 1fr }
+  .ops-window > div:first-child { display: grid; grid-template-columns: 1fr 1.18fr }
+  .operations .ops-window :is(button,select) { padding-inline: 4px }
+}
+@media print {
+  body:has(.operations) > nav, .ops-heading button.ops-primary, .ops-tools, .ops-note, .ops-transfer, .ops-dialog { display: none !important }
+  .operations { --ink: black !important; --paper: white !important; --accent: black !important }
+  .ops-workspace { padding: 0 }
+}
