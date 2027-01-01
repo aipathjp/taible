@@ -58,6 +58,27 @@ jobs:
           pnpm exec playwright test --workers=1 --retries=0 --output="$RUNNER_TEMP/browser" \
             e2e/operations.spec.ts e2e/reports.spec.ts e2e/ownership.spec.ts e2e/drag-interruption.spec.ts
 
+      - name: Prepare native build tools for offline source rebuilds
+        run: |
+          set -euo pipefail
+          # The React source workspace also includes the shared build tools.
+          # Prime the store in a separate copy, never the archives under test.
+          (cd packages/react && node ../../scripts/stage-package.mjs)
+          warm=$(mktemp -d "$RUNNER_TEMP/taible-tools.XXXXXX")
+          cp -R packages/react/dist/package/source/. "$warm/"
+          cd "$warm"
+          pnpm install --frozen-lockfile --ignore-scripts --os=linux --cpu=x64 --libc=glibc
+          # A missing optional binary need not fail install. Load it directly
+          # so a linker or resolution failure names the actual module.
+          node <<'NODE'
+          const { createRequire } = require('node:module');
+          const rollup = createRequire(require.resolve('tsup')).resolve('rollup');
+          const native = '@rollup/rollup-linux-x64-gnu';
+          console.log('Checking', native, 'from', rollup);
+          createRequire(rollup)(native);
+          console.log('Rollup', require(rollup).VERSION, 'loaded');
+          NODE
+
       - name: Check source, rebuild and compare both import conditions
         id: pack
         run: |
