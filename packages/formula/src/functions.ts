@@ -7,7 +7,7 @@
 
 import type { AstNode } from './ast.js';
 import type { EvalContext, FunctionImpl, FunctionRegistry } from './evaluator.js';
-import { scalarize, evaluate } from './evaluator.js';
+import { comparisonOperator, scalarize, evaluate } from './evaluator.js';
 import { FormulaError, DIV0, NA, NUM, REF, VALUE } from './errors.js';
 import {
   compareScalars,
@@ -76,11 +76,8 @@ function collectNumbers(args: readonly AstNode[], evaluate: Evaluate): number[] 
 }
 
 function argNumber(node: AstNode | undefined, evaluate: Evaluate): number | FormulaError {
-  /* v8 ignore start -- callers guard arity before reading required numeric args */
-  if (node === undefined) {
-    return VALUE;
-  }
-  /* v8 ignore stop */
+  // A sparse argument list can have a valid length but no numeric node.
+  if (node === undefined) return VALUE;
   return toNumber(scalarize(evaluate(node)));
 }
 
@@ -614,15 +611,14 @@ function makeCriterion(criterion: CellScalar): (value: CellScalar) => boolean {
   if (criterion === null) {
     return (v) => v === null;
   }
-  // The pattern matches any string, so `exec` never returns null and group 2
-  // (`.*`) is always present; only the optional operator (group 1) may be undefined.
-  const m = /^(<=|>=|<>|<|>|=)?(.*)$/.exec(criterion) as RegExpExecArray;
-  const op = m[1] ?? '';
-  const rhsRaw = m[2]!;
+  // Match the operator only, preserving all criterion text including line breaks.
+  const op = /^(?:<=|>=|<>|[<>=])/.exec(criterion)?.[0] ?? '';
+  const rhsRaw = criterion.slice(op.length);
   const rhsNum = Number(rhsRaw);
   const rhsIsNum = rhsRaw.trim() !== '' && !Number.isNaN(rhsNum);
 
-  if (op === '' || op === '=') {
+  const comparator = comparisonOperator(op);
+  if (!comparator || op === '=') {
     return (v) => (rhsIsNum ? Number(v) === rhsNum : toText(v).toUpperCase() === rhsRaw.toUpperCase());
   }
   if (op === '<>') {
@@ -633,20 +629,7 @@ function makeCriterion(criterion: CellScalar): (value: CellScalar) => boolean {
     if (!rhsIsNum) return false;
     const n = typeof v === 'number' ? v : Number(v);
     if (Number.isNaN(n)) return false;
-    switch (op) {
-      case '<':
-        return n < rhsNum;
-      case '>':
-        return n > rhsNum;
-      case '<=':
-        return n <= rhsNum;
-      case '>=':
-        return n >= rhsNum;
-      /* v8 ignore start -- op is constrained to the comparison set above */
-      default:
-        return false;
-      /* v8 ignore stop */
-    }
+    return comparator(compareScalars(n, rhsNum));
   };
 }
 
@@ -1809,7 +1792,8 @@ def('UNIQUE', (args, evaluate) => {
   const seen = new Set<string>();
   const out: Matrix = [];
   for (const row of m) {
-    const key = row.map(scalarKey).join(' ');
+    // A cell may contain any separator. Encode the typed tuple only for multi-column rows.
+    const key = row.length === 1 ? scalarKey(row[0]!) : JSON.stringify(row.map(scalarKey));
     if (!seen.has(key)) {
       seen.add(key);
       out.push([...row]);

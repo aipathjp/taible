@@ -26,8 +26,8 @@ import { expandStructuredRefs } from './structured-refs.js';
 import { evaluate, type EvalContext, type FunctionRegistry } from './evaluator.js';
 import { createDefaultFunctions } from './functions.js';
 import { extractReferences } from './references.js';
-import { DependencyGraph, topoSort } from './dependency-graph.js';
-import { FormulaError, CYCLE, SPILL } from './errors.js';
+import { DependencyGraph, splitCycleRemainder, topoSort } from './dependency-graph.js';
+import { FormulaError, CYCLE, REF, SPILL } from './errors.js';
 import type { CellScalar, FormulaValue, Matrix } from './values.js';
 import { scalarize } from './evaluator.js';
 import { NameRegistry } from './names.js';
@@ -47,19 +47,29 @@ function tryParse(body: string): AstNode | FormulaError {
   }
 }
 
-interface CellEntry {
-  /** The literal value, or null when the cell holds a formula. */
-  literal: CellScalar;
-  /** Parsed formula AST, or null for literal cells. */
+interface FormulaEntry {
+  /** Parsed formula AST, or null if parsing or access checks failed. */
   formula: AstNode | null;
   /** Original formula source (without `=`), for round-tripping. */
-  source: string | null;
+  source: string;
   /** Last computed value (the anchor/top-left value for a spilling array). */
   value: CellScalar | FormulaError;
   /** The spilled array when this cell anchors a multi-cell result, else null. */
   spill: Matrix | null;
   /** Keys this cell currently spills into (excludes the anchor itself). */
   spillKeys: string[];
+  /** Formula references without any extra watches for occupied targets. */
+  blockedRefs?: ReadonlySet<string>;
+}
+
+/** First value and spill owner before a cell changed in this recalculation. */
+interface PreviousCell {
+  value: CellScalar | FormulaError;
+  anchor?: string;
+}
+
+function remember(before: Map<string, PreviousCell>, key: string, previous: PreviousCell): void {
+  if (!before.has(key)) before.set(key, previous);
 }
 
 /** Where a spilled (non-anchor) cell gets its value from. */
@@ -72,7 +82,52 @@ interface SpillTarget {
   c: number;
 }
 
+export type FormulaPolicy = 'allow' | 'literal';
+
+export interface FormulaAccess {
+  /** Physical columns allowed to contain expressions. Everything else is literal. */
+  columns: readonly number[];
+  /** Inclusive, zero-based physical rectangles. Each reference must fit one. */
+  ranges: readonly { top: number; left: number; bottom: number; right: number }[];
+}
+
+function compileAccess(access: FormulaAccess) {
+  const valid = (n: number) => Number.isSafeInteger(n) && n >= 0;
+  const columns = new Set(access.columns);
+  const ranges = access.ranges.map(({ top, left, bottom, right }) => {
+    if (![top, left, bottom, right].every(valid) || bottom < top || right < left) {
+      throw new TypeError('Invalid formula reference range');
+    }
+    return { top, left, bottom, right };
+  });
+  if (![...columns].every(valid)) throw new TypeError('Invalid formula column');
+  const inside = (cell: CellAddress, area: typeof ranges[number]) =>
+    cell.row >= area.top && cell.row <= area.bottom && cell.col >= area.left && cell.col <= area.right;
+  // Validate the expanded syntax tree before dependency extraction. This
+  // includes unexecuted branches and ranges too large for expansion.
+  function permits(node: AstNode): boolean {
+    switch (node.kind) {
+      case 'name': return false;
+      case 'reference': return ranges.some(area => inside(node.ref, area));
+      case 'range': return ranges.some(area => inside(node.start, area) && inside(node.end, area));
+      case 'unary': return permits(node.operand);
+      case 'binary': return permits(node.left) && permits(node.right);
+      case 'call': return node.args.every(permits);
+      default: return true;
+    }
+  }
+  return { columns, permits };
+}
+
 export interface SheetEngineOptions {
+  /** Restrict formulas to specified columns and inputs. Implies literal mode
+   * for all other columns. Names and multi-cell spills are disabled. */
+  formulaAccess?: FormulaAccess;
+  /**
+   * 'literal' stores leading '=' in cell data as text. Explicit calculation
+   * APIs such as evaluateFormula remain available. Defaults to 'allow'.
+   */
+  formulaPolicy?: FormulaPolicy;
   functions?: FunctionRegistry;
   maxRangeCells?: number;
 }
@@ -101,8 +156,28 @@ function isSpillingArray(value: FormulaValue): value is Matrix {
 }
 
 export class SheetEngine {
-  private readonly cells = new Map<string, CellEntry>();
-  private readonly graph = new DependencyGraph();
+  readonly #formulaPolicy: FormulaPolicy;
+  readonly #access?: ReturnType<typeof compileAccess>;
+
+  allowsFormula(physicalCol: number): boolean {
+    return this.#formulaPolicy === 'allow' || this.#access?.columns.has(physicalCol) === true;
+  }
+
+  private parseExpression(body: string): AstNode | FormulaError {
+    const parsed = tryParse(this.expand(body));
+    if (this.#access && !FormulaError.is(parsed) && !this.#access.permits(parsed)) return REF;
+    return parsed;
+  }
+
+  /** Chosen when the engine is created, shared by all cell writes. */
+  get formulaPolicy(): FormulaPolicy {
+    return this.#formulaPolicy;
+  }
+
+  // Disjoint stores: ordinary data needs neither an AST nor spill bookkeeping.
+  private readonly literals = new Map<string, NonNullable<CellScalar>>();
+  private readonly formulas = new Map<string, FormulaEntry>();
+  private graph = new DependencyGraph();
   private readonly functions: FunctionRegistry;
   private readonly maxRangeCells: number;
   private readonly names = new NameRegistry();
@@ -113,6 +188,15 @@ export class SheetEngine {
   private readonly tables = new Map<string, TableDef>();
 
   constructor(options: SheetEngineOptions = {}) {
+    const { formulaAccess, formulaPolicy = formulaAccess === undefined ? 'allow' : 'literal' } = options;
+    if (formulaAccess !== undefined) {
+      if (formulaPolicy !== 'literal') throw new TypeError('Use literal mode with formula access');
+      this.#access = compileAccess(formulaAccess);
+    }
+    if (formulaPolicy !== 'allow' && formulaPolicy !== 'literal') {
+      throw new TypeError('Invalid formula policy');
+    }
+    this.#formulaPolicy = formulaPolicy;
     this.functions = options.functions ?? createDefaultFunctions();
     this.maxRangeCells = options.maxRangeCells ?? 1_000_000;
     this.evalContext = {
@@ -120,6 +204,15 @@ export class SheetEngine {
       getCell: (ref) => this.getValue({ row: ref.row, col: ref.col }),
       getName: (name) => this.resolveName(name),
     };
+  }
+
+  /** Start a new sheet on this engine, retaining its formula policy,
+   * registered functions, names and tables. No old references are evaluated. */
+  protected resetCells(): void {
+    this.literals.clear();
+    this.formulas.clear();
+    this.spillMap.clear();
+    this.graph = new DependencyGraph();
   }
 
   /**
@@ -196,61 +289,61 @@ export class SheetEngine {
   }
 
   /**
-   * Set a cell's content. A string beginning with `=` is treated as a formula.
+   * Set a cell's content. A leading `=` starts a formula in authorized columns.
    * Returns the set of cell keys whose value changed (including this one).
    */
   setContent(address: CellAddress, raw: CellContent): Set<string> {
     const key = addressKey(address);
-    const isFormula = typeof raw === 'string' && raw.startsWith('=') && raw.length > 1;
+    const isFormula = typeof raw === 'string' && raw.length > 1 && raw.startsWith('=') &&
+      this.allowsFormula(address.col);
 
-    // Writing real content into a cell removes any previous formula's spill.
-    const existing = this.cells.get(key);
-    if (existing !== undefined) {
-      this.clearSpill(existing);
-    }
+    const existing = this.formulas.get(key);
+    // Remove stale ownership edges before parsing the replacement: its formula
+    // may legitimately read an address previously occupied by this array.
+    const released = existing?.spill ? this.clearSpill(existing) : undefined;
 
     if (isFormula) {
-      const body = raw.slice(1);
-      // Structured refs (Table[Col]) expand to A1 ranges before parsing; the
-      // original body is kept as `source` for round-tripping.
-      const parsed = tryParse(this.expand(body));
-      if (FormulaError.is(parsed)) {
-        // Store the parse error as the cell value.
-        this.cells.set(key, this.makeEntry({ source: body, value: parsed }));
-        this.graph.clear(key);
-        return this.recompute([key]);
-      }
-      this.cells.set(key, this.makeEntry({ formula: parsed, source: body }));
-      const refs = extractReferences(parsed, { maxRangeCells: this.maxRangeCells });
-      this.graph.setPrecedents(key, refs);
+      // Keep the unexpanded source for round-tripping, including parse errors.
+      const source = raw.slice(1);
+      const parsed = this.parseExpression(source);
+      const failed = FormulaError.is(parsed);
+      this.literals.delete(key);
+      this.formulas.set(key, {
+        source,
+        formula: failed ? null : parsed,
+        value: failed ? parsed : null,
+        spill: null,
+        spillKeys: [],
+      });
+      if (failed) this.graph.clear(key);
+      else this.graph.setPrecedents(key, extractReferences(parsed, { maxRangeCells: this.maxRangeCells }));
     } else {
-      if (raw === null) {
-        this.cells.delete(key);
-      } else {
-        this.cells.set(key, this.makeEntry({ literal: raw, value: raw }));
+      if (raw === null) this.literals.delete(key);
+      else this.literals.set(key, raw);
+
+      // A direct write is always reported, including a repeated value or an
+      // empty cell. Blocked arrays watch their targets through reverse edges.
+      if (this.formulas.size === 0 || (
+        existing === undefined && !this.spillMap.has(key) && this.graph.getDependents(key).size === 0
+      )) {
+        return new Set<string>().add(key);
       }
+      this.formulas.delete(key);
       this.graph.clear(key);
     }
 
-    return this.recompute([key]);
-  }
-
-  /** Build a CellEntry, filling spill bookkeeping defaults. */
-  private makeEntry(partial: Partial<CellEntry>): CellEntry {
-    return {
-      literal: partial.literal ?? null,
-      formula: partial.formula ?? null,
-      source: partial.source ?? null,
-      value: partial.value ?? null,
-      spill: null,
-      spillKeys: [],
-    };
+    return this.recompute(key, released);
   }
 
   /** Read the current computed value of a cell (resolving spilled cells). */
   getValue(address: CellAddress): CellScalar | FormulaError {
-    const key = addressKey(address);
-    const entry = this.cells.get(key);
+    return this.valueAt(addressKey(address));
+  }
+
+  private valueAt(key: string): CellScalar | FormulaError {
+    const literal = this.literals.get(key);
+    if (literal !== undefined) return literal;
+    const entry = this.formulas.get(key);
     if (entry !== undefined) {
       return entry.value;
     }
@@ -258,59 +351,58 @@ export class SheetEngine {
     if (target !== undefined) {
       // Invariant: a spillMap entry always points at a live anchor whose
       // `spill` matrix holds the indexed slot (set/cleared in lockstep).
-      return this.cells.get(target.anchor)!.spill![target.r]![target.c]!;
+      return this.formulas.get(target.anchor)!.spill![target.r]![target.c]!;
     }
     return null;
   }
 
   /** Read the original input of a cell: `=formula` or its literal. */
   getContent(address: CellAddress): CellContent {
-    const entry = this.cells.get(addressKey(address));
-    if (entry === undefined) {
-      return null;
-    }
-    if (entry.source !== null) {
-      return `=${entry.source}`;
-    }
-    return entry.literal;
+    const key = addressKey(address);
+    const entry = this.formulas.get(key);
+    return entry === undefined ? this.literals.get(key) ?? null : `=${entry.source}`;
   }
 
   /** Parse and evaluate a one-off formula without storing it. */
   evaluateFormula(body: string): FormulaValue {
     const trimmed = body.startsWith('=') ? body.slice(1) : body;
-    const parsed = tryParse(this.expand(trimmed));
+    const parsed = this.parseExpression(trimmed);
     return FormulaError.is(parsed) ? parsed : evaluate(parsed, this.evalContext);
   }
 
-  /**
-   * Remove an anchor's spill registrations (spillMap entries + the anchor→cell
-   * graph edges), recording each freed key into `removed` when provided.
-   */
-  private clearSpill(entry: CellEntry, removed?: Set<string>): void {
+  /** Detach a spill and retain its previous membership and values for diffing. */
+  private clearSpill(entry: FormulaEntry): Map<string, PreviousCell> {
+    const removed = new Map<string, PreviousCell>();
     for (const k of entry.spillKeys) {
+      const slot = this.spillMap.get(k)!;
+      removed.set(k, { anchor: slot.anchor, value: entry.spill![slot.r]![slot.c]! });
       this.spillMap.delete(k);
-      this.graph.clear(k);
-      removed?.add(k);
+      // Writing a formula into a slot already replaced its ownership edge
+      // with the new formula's own references. Keep those references intact.
+      if (!this.formulas.has(k)) this.graph.clear(k);
     }
     entry.spillKeys = [];
     entry.spill = null;
+    return removed;
   }
 
-  /**
-   * Recompute the cells affected by changes to `seeds`, returning the keys
-   * whose value actually changed. The computation iterates to a fixpoint: each
-   * round re-seeds with cells whose spill membership changed, so formulas that
-   * reference a cell which only just became (or stopped being) spilled-into are
-   * picked up. A guard bounds the loop against pathological cascades.
-   */
-  private recompute(seeds: string[]): Set<string> {
-    const changed = new Set<string>();
-    let frontier = seeds;
-    let guard = 0;
-    const maxRounds = this.cells.size + seeds.length + 2;
-    while (frontier.length > 0 && guard <= maxRounds) {
-      guard++;
-      frontier = this.recomputeRound(frontier, changed);
+  private recompute(key: string, before = new Map<string, PreviousCell>()): Set<string> {
+    // Former slots and the direct write are one dependency frontier. Readers
+    // of a withdrawn slot must run even when the replacement doesn't spill.
+    let frontier = [key, ...before.keys()];
+    const held = new Set<string>();
+    const maxRounds = this.size + 3;
+    for (let round = 0; frontier.length > 0 && round <= maxRounds; round++) {
+      frontier = this.recomputeRound(frontier, before, held);
+    }
+
+    // Always report the write. For everything else compare final values and
+    // ownership, excluding stable overlaps and transient intermediate changes.
+    const changed = new Set<string>().add(key);
+    for (const [k, old] of before) {
+      if (old.anchor !== this.spillMap.get(k)?.anchor || !valuesEqual(old.value, this.valueAt(k))) {
+        changed.add(k);
+      }
     }
     return changed;
   }
@@ -320,7 +412,7 @@ export class SheetEngine {
    * order and returns the spilled-cell keys whose membership or value changed
    * (the seeds for the next round).
    */
-  private recomputeRound(seeds: string[], changed: Set<string>): string[] {
+  private recomputeRound(seeds: string[], before: Map<string, PreviousCell>, held: Set<string>): string[] {
     // A write to a spilled cell must re-run its anchor to detect (un)blocking.
     const expanded = new Set<string>(seeds);
     for (const s of seeds) {
@@ -334,36 +426,57 @@ export class SheetEngine {
     // Order formula cells; spilled-cell placeholders are included so a
     // dependent of a spilled cell is sequenced after that cell's anchor.
     const nodes = [...affected].filter(
-      (k) => (this.cells.get(k)?.formula ?? null) !== null || this.spillMap.has(k),
+      (k) => !held.has(k) && ((this.formulas.get(k)?.formula ?? null) !== null || this.spillMap.has(k)),
     );
-    const { order, cyclic } = topoSort(nodes, (k) => this.graph.getPrecedents(k));
-
-    for (const seed of seeds) {
-      changed.add(seed);
-    }
+    // Occupancy watches wake a blocked anchor but are not value references.
+    // A blocker can safely read the anchor without creating a circular formula.
+    const precedents = (k: string) => this.formulas.get(k)?.blockedRefs ?? this.graph.getPrecedents(k);
+    const { order, cyclic: blocked } = topoSort(nodes, precedents);
+    // Only a blocked graph needs a component search. Snapshot its ordering
+    // before evaluating any formulas that could move spill edges.
+    const remainder = blocked.size === 0 ? null : splitCycleRemainder(blocked, precedents);
 
     const spillDelta: string[] = [];
     for (const key of order) {
-      this.evaluateCell(key, changed, spillDelta);
+      this.evaluateCell(key, before, spillDelta);
+    }
+    if (!remainder) return spillDelta;
+    const { cyclic } = remainder;
+    // Stop an array that reads its own output from recreating the cycle
+    // after withdrawal. Formulas reading the freed slots still need to run.
+    for (const key of cyclic) {
+      const entry = this.formulas.get(key);
+      if (entry?.spill && this.graph.collectAffected(entry.spillKeys).has(key)) held.add(key);
     }
     for (const key of cyclic) {
-      const entry = this.cells.get(key);
-      if (entry !== undefined && !(FormulaError.is(entry.value) && entry.value.type === '#CYCLE!')) {
-        this.clearSpill(entry, changed);
+      const entry = this.formulas.get(key);
+      if (entry === undefined) continue;
+      // The old top-left value may already be a propagated #CYCLE! even
+      // while other slots of its array are still live.
+      if (entry.spill) {
+        for (const [k, old] of this.clearSpill(entry)) {
+          remember(before, k, old);
+          spillDelta.push(k);
+        }
+      }
+      if (!valuesEqual(entry.value, CYCLE)) {
+        remember(before, key, { value: entry.value });
         entry.value = CYCLE;
-        changed.add(key);
       }
     }
+    // Normal error propagation, IFERROR and array evaluation all apply
+    // outside the cycle, even when the dependents were registered first.
+    for (const key of remainder.order) this.evaluateCell(key, before, spillDelta);
     return spillDelta;
   }
 
   /**
    * Evaluate one formula cell, applying or clearing its spill and recording
-   * value changes into `changed` and spill-membership changes into `spillDelta`.
+   * original values into `before` and spill-membership changes into `spillDelta`.
    * Non-formula keys (literal cells and spilled placeholders) are skipped.
    */
-  private evaluateCell(key: string, changed: Set<string>, spillDelta: string[]): void {
-    const entry = this.cells.get(key);
+  private evaluateCell(key: string, before: Map<string, PreviousCell>, spillDelta: string[]): void {
+    const entry = this.formulas.get(key);
     if (entry === undefined || entry.formula === null) {
       return;
     }
@@ -371,46 +484,30 @@ export class SheetEngine {
     // Reset to the formula's pure precedents, dropping any watch edges added by
     // a prior blocked spill so a successful re-spill cannot form a false cycle
     // with its own (target → anchor) edges.
-    const refs = extractReferences(entry.formula, { maxRangeCells: this.maxRangeCells });
+    const refs = entry.blockedRefs ?? this.graph.getPrecedents(key);
+    if (entry.blockedRefs) delete entry.blockedRefs;
     this.graph.setPrecedents(key, refs);
 
     const raw = evaluate(entry.formula, this.evalContext);
 
-    // Snapshot the previous spill so we can diff membership and values. A
-    // non-empty spillKeys list implies entry.spill is the matrix it indexes.
-    const oldKeys = new Set(entry.spillKeys);
-    const oldValues = new Map<string, CellScalar | FormulaError>();
-    for (const k of entry.spillKeys) {
-      const t = this.spillMap.get(k)!;
-      oldValues.set(k, entry.spill![t.r]![t.c]!);
-    }
-
-    this.clearSpill(entry);
-
-    const newValue = isSpillingArray(raw) ? this.applySpill(key, entry, raw, refs) : scalarize(raw);
+    const oldSlots = this.clearSpill(entry);
+    const newValue = isSpillingArray(raw)
+      ? this.#access ? SPILL : this.applySpill(key, entry, raw, refs)
+      : scalarize(raw);
     const previous = entry.value;
     entry.value = newValue;
-    if (!valuesEqual(previous, newValue)) {
-      changed.add(key);
-    }
+    if (!valuesEqual(previous, newValue)) remember(before, key, { value: previous });
 
-    // Diff the spill region: removals, additions, and value changes all need
-    // their dependents revisited on the next round.
-    const newKeys = new Set(entry.spillKeys);
-    for (const k of oldKeys) {
-      if (!newKeys.has(k)) {
-        changed.add(k);
+    for (const [k, old] of oldSlots) {
+      if (!this.spillMap.has(k)) {
+        remember(before, k, old);
         spillDelta.push(k);
       }
     }
-    for (const k of newKeys) {
-      const t = this.spillMap.get(k)!;
-      const current = entry.spill![t.r]![t.c]!;
-      if (!oldKeys.has(k)) {
-        changed.add(k);
-        spillDelta.push(k);
-      } else if (!valuesEqual(oldValues.get(k)!, current)) {
-        changed.add(k);
+    for (const k of entry.spillKeys) {
+      const old = oldSlots.get(k);
+      if (old === undefined || !valuesEqual(old.value, this.valueAt(k))) {
+        remember(before, k, old ?? { value: null });
         spillDelta.push(k);
       }
     }
@@ -425,9 +522,9 @@ export class SheetEngine {
    */
   private applySpill(
     key: string,
-    entry: CellEntry,
+    entry: FormulaEntry,
     matrix: Matrix,
-    refs: Iterable<string>,
+    refs: ReadonlySet<string>,
   ): CellScalar | FormulaError {
     const { row, col } = parseKey(key);
     const rows = matrix.length;
@@ -449,10 +546,11 @@ export class SheetEngine {
     // anchor's spill. Own old spill was cleared, so it does not self-block.
     const blocked = region.some(({ key: tkey }) => {
       const owner = this.spillMap.get(tkey);
-      return this.cells.has(tkey) || (owner !== undefined && owner.anchor !== key);
+      return this.literals.has(tkey) || this.formulas.has(tkey) || (owner !== undefined && owner.anchor !== key);
     });
     if (blocked) {
       // Watch the whole intended region so clearing the obstruction re-spills.
+      entry.blockedRefs = refs;
       this.graph.setPrecedents(key, [...refs, ...region.map((t) => t.key)]);
       return SPILL;
     }
@@ -471,7 +569,7 @@ export class SheetEngine {
 
   /** Number of stored (non-empty) cells. */
   get size(): number {
-    return this.cells.size;
+    return this.literals.size + this.formulas.size;
   }
 }
 

@@ -129,6 +129,12 @@ const COMPARATORS: Record<string, (c: number) => boolean> = {
   '>=': (c) => c >= 0,
 };
 
+/** Shared by binary expressions and numeric criteria. Only registered
+ * operators can run, including when an AST comes from serialized input. */
+export function comparisonOperator(op: string) {
+  return Object.hasOwn(COMPARATORS, op) ? COMPARATORS[op] : undefined;
+}
+
 function evalBinary(op: string, leftNode: AstNode, rightNode: AstNode, ctx: EvalContext): FormulaValue {
   const left = scalarize(evaluate(leftNode, ctx));
   if (FormulaError.is(left)) {
@@ -143,7 +149,7 @@ function evalBinary(op: string, leftNode: AstNode, rightNode: AstNode, ctx: Eval
     return toText(left) + toText(right);
   }
 
-  const comparator = COMPARATORS[op];
+  const comparator = comparisonOperator(op);
   if (comparator !== undefined) {
     return comparator(compareScalars(left, right));
   }
@@ -170,10 +176,8 @@ function evalBinary(op: string, leftNode: AstNode, rightNode: AstNode, ctx: Eval
       const result = Math.pow(a, b);
       return Number.isFinite(result) ? result : NUM;
     }
-    /* v8 ignore start -- op is constrained to the arithmetic set by the parser */
     default:
       return VALUE;
-    /* v8 ignore stop */
   }
 }
 

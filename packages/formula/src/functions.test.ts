@@ -262,3 +262,18 @@ describe('registry', () => {
     expect(names.length).toBeGreaterThan(40);
   });
 });
+
+describe('conditional comparisons', () => {
+  it('treats a multiline text criterion as one value, including a leading comparison symbol', () => {
+    const cells = { '0,0': 'Item\nA', '1,0': 'Item\nB', '0,1': '=item\na', '1,1': '<>item\na' };
+    expect(evalFormula('COUNTIF(A1:A2,B1)', cells)).toBe(1);
+    expect(evalFormula('COUNTIF(A1:A2,B2)', cells)).toBe(1);
+  });
+  it('recognizes numeric comparisons and keeps malformed comparison strings out of numeric matches', () => {
+    const cells = { '0,0': 0, '1,0': 10, '2,0': '9' };
+    expect(evalFormula('COUNTIF(A1:A3,"<=9")', cells)).toBe(2);
+    expect(evalFormula('COUNTIF(A1:A3,"<>9")', cells)).toBe(2);
+    expect(evalFormula('COUNTIF(A1:A3,">=9")', cells)).toBe(2);
+    expect(evalFormula('COUNTIF(A1:A3,"<<9")', cells)).toBe(0);
+  });
+});
