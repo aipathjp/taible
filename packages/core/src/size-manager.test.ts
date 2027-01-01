@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { SizeManager } from './size-manager.js';
 
 const make = (count = 100, defaultSize = 20, minSize?: number) =>
@@ -143,5 +143,85 @@ describe('offset/index round-trip with mixed overrides', () => {
       // The index at the leading edge of i is i itself.
       expect(sm.getIndexAt(off)).toBe(i);
     }
+  });
+});
+
+describe('sparse sizing at scale', () => {
+  it('does not walk the map again for repeated totals, lookups or identical writes', () => {
+    const sm = make(20_000, 24, 12);
+    for (let i = 0; i < 20_000; i += 2) sm.setSize(i, i % 4 === 0 ? 12 : 36);
+    const key = sm.getLayoutSignature();
+    const iteration = vi.spyOn(Map.prototype, Symbol.iterator);
+    const keys = vi.spyOn(Map.prototype, 'keys');
+    let scans: number;
+    let last = 0;
+    try {
+      iteration.mockClear();
+      keys.mockClear();
+      for (let i = 0; i < 100; i++) {
+        sm.setCount(20_000);
+        sm.setSize(0, 1); // still clamped to 12
+        sm.resetSize(1);
+        last = sm.getIndexAt(sm.getTotalSize() - 100 + i);
+        sm.getLayoutSignature();
+      }
+      scans = iteration.mock.calls.length + keys.mock.calls.length;
+    } finally {
+      keys.mockRestore();
+      iteration.mockRestore();
+    }
+    expect(last).toBe(19_999);
+    expect(scans).toBe(0);
+    expect(sm.getLayoutSignature()).toBe(key);
+  });
+
+  it('addresses both uniform and sparse indices above the signed 32-bit range', () => {
+    const count = 3_000_000_000;
+    const sm = make(count, 10);
+    const offsets = vi.spyOn(sm, 'getOffset');
+    expect(sm.getIndexAt(count * 10 - 1)).toBe(count - 1);
+    expect(offsets).not.toHaveBeenCalled();
+    const index = 2_500_000_000;
+    sm.setSize(index, 60);
+    sm.setSize(count - 1, 5);
+    expect(sm.getIndexAt(index * 10 + 59)).toBe(index);
+    expect(sm.getIndexAt(index * 10 + 60)).toBe(index + 1);
+    expect(sm.getIndexAt(count * 10 + 40)).toBe(count - 1);
+    expect(sm.getTotalSize()).toBe(count * 10 + 45);
+  });
+
+  it('resolves both directions of division rounding at fractional edges', () => {
+    const sm = make(500, 9.3);
+    expect(sm.getIndexAt(418.5)).toBe(44); // 45 * 9.3 is slightly larger
+    expect(sm.getIndexAt(139.5)).toBe(15); // 139.5 / 9.3 is slightly smaller
+    for (let i = 499; i >= 0; i -= 3) sm.setSize(i, (i % 7) + 5.7);
+    for (let i = 0; i < 500; i++) {
+      const edge = sm.getOffset(i);
+      expect(sm.getIndexAt(edge)).toBe(i);
+      expect(sm.getIndexAt(edge - 0.001)).toBe(Math.max(0, i - 1));
+    }
+    expect(sm.getTotalSize()).toBe(sm.getOffset(500));
+  });
+
+  it('invalidates the aggregate and key after overwrite, reset, shrink and regrowth', () => {
+    const sm = make(6);
+    const uniform = sm.getLayoutSignature();
+    sm.setSize(1, 18.25);
+    sm.setSize(4, 21.75);
+    expect(sm.getTotalSize()).toBe(120);
+    expect(sm.getLayoutSignature()).not.toBe(uniform);
+    sm.setSize(4, 31.75);
+    expect(sm.getTotalSize()).toBe(130);
+    sm.setCount(2);
+    expect(sm.getTotalSize()).toBe(38.25);
+    const short = sm.getLayoutSignature();
+    sm.setCount(6);
+    expect(sm.getLayoutSignature()).not.toBe(short);
+    expect(sm.getSize(4)).toBe(20);
+    sm.resetSize(1);
+    expect(sm.getLayoutSignature()).toBe(uniform);
+    sm.setCount(0);
+    expect(sm.getLayoutSignature()).toBe('0*0|');
+    expect(sm.getIndexAt(55)).toBe(0);
   });
 });

@@ -190,12 +190,18 @@ function layoutCartesian(
   const layout = emptyLayout(spec.kind, plot);
   layout.legend = legend;
 
-  const allValues = spec.series.flatMap((s) => s.values.filter((v) => Number.isFinite(v)));
-  if (allValues.length === 0) {
-    return layout;
+  let dataMin = Infinity;
+  let dataMax = -Infinity;
+  let categoryCount = 0;
+  for (const series of spec.series) {
+    categoryCount = Math.max(categoryCount, series.values.length);
+    for (const value of series.values) {
+      if (!Number.isFinite(value)) continue;
+      dataMin = Math.min(dataMin, value);
+      dataMax = Math.max(dataMax, value);
+    }
   }
-  let dataMin = Math.min(...allValues);
-  let dataMax = Math.max(...allValues);
+  if (dataMin === Infinity) return layout;
   // Bars are measured from a zero baseline; include 0 in the domain.
   if (spec.kind === 'bar') {
     dataMin = Math.min(dataMin, 0);
@@ -207,7 +213,6 @@ function layoutCartesian(
 
   layout.yTicks = scale.ticks.map((v) => ({ pos: toY(v), value: v, label: String(v) }));
 
-  const categoryCount = Math.max(...spec.series.map((s) => s.values.length), 0);
   const categories = spec.categories ?? [];
   layout.xTicks = Array.from({ length: categoryCount }, (_, i) => ({
     pos:

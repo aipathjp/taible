@@ -84,16 +84,37 @@ export class ValidationModel {
   private readonly columnValidators = new Map<number, Validator>();
   private readonly cellValidators = new Map<string, Validator>();
   private readonly invalid = new Map<string, Cell>();
+  private readonly pending = new Map<string, symbol>();
   private readonly listeners = new Set<() => void>();
+  private rulesVersion = 0;
+
+  /** Monotonic rule revision for consumers staging a multi-cell change. */
+  get rulesRevision(): number {
+    return this.rulesVersion;
+  }
+
+  /** Resolve dynamic metadata only when no explicit cell/column validator exists. */
+  constructor(private readonly fallback?: (row: number, col: number) => Validator | undefined) {}
 
   /** Set (or replace) the validator applied to every cell in a column. */
   setColumnValidator(col: number, v: Validator): void {
+    this.rulesVersion++;
+    for (const key of this.pending.keys()) {
+      if (key.endsWith(':' + col)) this.pending.delete(key);
+    }
     this.columnValidators.set(col, v);
   }
 
   /** Set (or replace) the validator for a single cell; overrides the column. */
   setCellValidator(row: number, col: number, v: Validator): void {
+    this.rulesVersion++;
+    this.cancelPending(row, col);
     this.cellValidators.set(cellKey(row, col), v);
+  }
+
+  /** An intervening write supersedes the previous check for that cell only. */
+  cancelPending(row: number, col: number): void {
+    if (this.pending.size) this.pending.delete(cellKey(row, col));
   }
 
   /** Resolve the effective validator (cell takes precedence over column). */
@@ -102,27 +123,49 @@ export class ValidationModel {
     if (cell !== undefined) {
       return cell;
     }
-    return this.columnValidators.get(col);
+    return this.columnValidators.get(col) ?? this.fallback?.(row, col);
   }
 
   /**
    * Validate a value against the effective validator. With no validator the
-   * value is treated as valid. Updates the invalid set and emits accordingly.
+   * value is treated as valid. Only the latest check updates the invalid
+   * set or emits a warning. With onInvalid, validation errors are warnings.
    */
-  async validate(row: number, col: number, value: CellValue): Promise<boolean> {
+  async validate(row: number, col: number, value: CellValue, onInvalid?: () => void): Promise<boolean> {
     const validator = this.getValidator(row, col);
     if (validator === undefined) {
       return true;
     }
-    const ok = await validator(value);
     const key = cellKey(row, col);
+    const ticket = Symbol();
+    this.pending.set(key, ticket);
+    let ok: boolean;
+    try {
+      ok = await validator(value);
+    } catch (error) {
+      if (!onInvalid) {
+        if (this.pending.get(key) === ticket) this.pending.delete(key);
+        throw error;
+      }
+      ok = false;
+    }
+    if (this.pending.get(key) === ticket) {
+      this.recordResult(row, col, ok);
+      if (!ok) onInvalid?.();
+    }
+    return ok;
+  }
+
+  /** Record a synchronous pre-commit validation without writing a rejected value. */
+  recordResult(row: number, col: number, ok: boolean): void {
+    const key = cellKey(row, col);
+    this.pending.delete(key);
     if (ok) {
       this.invalid.delete(key);
     } else {
       this.invalid.set(key, { row, col });
     }
     this.emit();
-    return ok;
   }
 
   /** Is the cell currently in the invalid set? */
@@ -137,6 +180,7 @@ export class ValidationModel {
 
   /** Clear the invalid set and notify subscribers. */
   clearInvalid(): void {
+    this.pending.clear();
     this.invalid.clear();
     this.emit();
   }

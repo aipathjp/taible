@@ -28,7 +28,8 @@ export class SizeManager {
   private sortedKeys: number[] = [];
   /** Cumulative *extra* size (override - default) up to and including sortedKeys[i]. */
   private prefixExtra: number[] = [];
-  private dirty = true;
+  private dirty = false;
+  private signature?: string;
 
   constructor(options: SizeManagerOptions) {
     if (options.count < 0) {
@@ -52,14 +53,15 @@ export class SizeManager {
     if (count < 0) {
       throw new RangeError(`count must be >= 0, got ${count}`);
     }
-    this.count = count;
-    // Drop overrides that fall outside the new range.
-    for (const key of [...this.overrides.keys()]) {
-      if (key >= count) {
-        this.overrides.delete(key);
+    if (count === this.count) return;
+    // Growing the axis doesn't affect any existing prefix.
+    if (count < this.count) {
+      for (const key of this.overrides.keys()) {
+        if (key >= count) this.resetSize(key);
       }
     }
-    this.dirty = true;
+    this.count = count;
+    this.signature = undefined;
   }
 
   /** Size (px) of a single index. */
@@ -77,24 +79,38 @@ export class SizeManager {
     if (index < 0 || index >= this.count) {
       throw new RangeError(`index ${index} out of bounds [0, ${this.count})`);
     }
-    this.overrides.set(index, Math.max(this.minSize, size));
-    this.dirty = true;
+    const clamped = Math.max(this.minSize, size);
+    if (this.overrides.get(index) === clamped) return;
+    this.overrides.set(index, clamped);
+    this.invalidate();
   }
 
   /** Remove an override, reverting the index to the default size. */
   resetSize(index: number): void {
     if (this.overrides.delete(index)) {
-      this.dirty = true;
+      this.invalidate();
     }
   }
 
-  /** Total pixel extent of all indices. */
+  private invalidate(): void {
+    this.dirty = true;
+    this.signature = undefined;
+  }
+
+  /** Total extent, using the same summation order as the final pixel offset. */
   getTotalSize(): number {
-    let extra = 0;
-    for (const [, size] of this.overrides) {
-      extra += size - this.defaultSize;
+    this.rebuild();
+    return this.count * this.defaultSize + (this.prefixExtra.at(-1) ?? 0);
+  }
+
+  /** @internal Exact, insertion-order-independent layout key, shared across frames. */
+  getLayoutSignature(): string {
+    if (this.signature === undefined) {
+      const total = this.getTotalSize();
+      const overrides = this.sortedKeys.map(i => `${i}:${this.overrides.get(i)}`).join(',');
+      this.signature = `${this.count}*${total}|${overrides}`;
     }
-    return this.count * this.defaultSize + extra;
+    return this.signature;
   }
 
   /** Pixel offset of the leading edge of `index`. */
@@ -103,8 +119,8 @@ export class SizeManager {
       return 0;
     }
     const clamped = Math.min(index, this.count);
-    // Base offset assuming all default, plus accumulated extras before `clamped`.
-    return clamped * this.defaultSize + this.extraBefore(clamped);
+    const base = clamped * this.defaultSize;
+    return this.overrides.size === 0 ? base : base + this.extraBefore(clamped);
   }
 
   /**
@@ -112,41 +128,38 @@ export class SizeManager {
    * Returns 0 for an empty axis.
    */
   getIndexAt(offset: number): number {
-    if (this.count === 0) {
-      return 0;
-    }
-    if (offset <= 0) {
-      return 0;
-    }
-    const total = this.getTotalSize();
-    if (offset >= total) {
-      return this.count - 1;
-    }
-    // Binary search for the largest index whose offset <= target.
+    if (this.count === 0 || !(offset > 0)) return 0;
+    if (offset >= this.getTotalSize()) return this.count - 1;
+
+    // Find the first override ending after the target. Leading edges from the
+    // previous override's end through this override all share the same extra.
+    // With no overrides the search is empty, even for billions of indices.
     let lo = 0;
-    let hi = this.count - 1;
+    let hi = this.sortedKeys.length;
     while (lo < hi) {
-      const mid = (lo + hi + 1) >> 1;
-      if (this.getOffset(mid) <= offset) {
-        lo = mid;
-      } else {
-        hi = mid - 1;
-      }
+      const mid = Math.floor((lo + hi) / 2);
+      const end = (this.sortedKeys[mid]! + 1) * this.defaultSize + this.prefixExtra[mid]!;
+      if (end <= offset) lo = mid + 1;
+      else hi = mid;
     }
-    return lo;
+    const extra = lo === 0 ? 0 : this.prefixExtra[lo - 1]!;
+    const last = this.sortedKeys[lo] ?? this.count - 1;
+    const index = Math.min(last, Math.floor((offset - extra) / this.defaultSize));
+    // Division can round to either side of a fractional pixel boundary. Use
+    // the same multiply-and-add as getOffset to settle the adjacent edges.
+    if (index * this.defaultSize + extra > offset) return index - 1;
+    if (index < last && (index + 1) * this.defaultSize + extra <= offset) return index + 1;
+    return index;
   }
 
   /** Sum of (override - default) for all overridden indices strictly below `index`. */
   private extraBefore(index: number): number {
     this.rebuild();
-    if (this.sortedKeys.length === 0 || index <= 0) {
-      return 0;
-    }
     // Largest position p with sortedKeys[p] < index.
     let lo = 0;
     let hi = this.sortedKeys.length;
     while (lo < hi) {
-      const mid = (lo + hi) >> 1;
+      const mid = Math.floor((lo + hi) / 2);
       if (this.sortedKeys[mid]! < index) {
         lo = mid + 1;
       } else {

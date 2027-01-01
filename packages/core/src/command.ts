@@ -7,9 +7,19 @@
  * spanning many cells) is undone atomically.
  */
 
+import { checkUndoCost, commandCost, forecastUndo, sumCosts, type UndoCost, type UndoBudget } from './undo-budget.js';
+
 export interface Command {
+  /** Retained payload estimate, evaluated after the first successful apply. */
+  readonly historyCost?: UndoCost;
   /** A human-readable label, useful for menus / tests. */
   readonly label: string;
+  /**
+   * Optional, side-effect-free preflight for history replay. Undo checks the
+   * inverse and redo checks the original. A missing guard permits replay.
+   * The caller remains responsible for authorizing the initial execution.
+   */
+  canApply?(): boolean;
   /** Perform the command's effect. */
   apply(): void;
   /** Build the command that reverses this one (called after apply). */
@@ -24,6 +34,15 @@ export class CompositeCommand implements Command {
   constructor(commands: readonly Command[], label = 'composite') {
     this.commands = commands;
     this.label = label;
+  }
+
+  private cost?: UndoCost;
+  get historyCost(): UndoCost {
+    return this.cost ??= sumCosts(this.commands.map(commandCost));
+  }
+
+  canApply(): boolean {
+    return this.commands.every((command) => command.canApply === undefined || command.canApply());
   }
 
   apply(): void {
@@ -42,12 +61,14 @@ export class CompositeCommand implements Command {
 export interface UndoManagerOptions {
   /** Maximum undo depth; older entries are discarded. Default 100. */
   limit?: number;
+  budget?: UndoBudget;
 }
 
 export class UndoManager {
   private readonly undoStack: Command[] = [];
   private readonly redoStack: Command[] = [];
   private readonly limit: number;
+  private readonly budget?: UndoBudget;
 
   private batching = false;
   private batch: Command[] = [];
@@ -55,8 +76,12 @@ export class UndoManager {
 
   constructor(options: UndoManagerOptions = {}) {
     this.limit = options.limit ?? 100;
-    if (this.limit < 1) {
-      throw new RangeError('limit must be >= 1');
+    if (options.budget) {
+      checkUndoCost({ cells: options.budget.maxCells, bytes: options.budget.maxBytes });
+      this.budget = { ...options.budget };
+    }
+    if (!Number.isSafeInteger(this.limit) || this.limit < 1) {
+      throw new RangeError('limit must be a positive safe integer');
     }
   }
 
@@ -88,6 +113,17 @@ export class UndoManager {
     }
     if (this.batching) {
       this.batch.push(command);
+      return;
+    }
+    if (this.budget) {
+      const next = this.preview([commandCost(command)]);
+      try {
+        if (next.discarded || next.redoDiscarded) this.budget.beforeDiscard?.(next);
+      } finally {
+        this.undoStack.push(command);
+        this.undoStack.splice(0, next.discarded);
+        this.redoStack.length = 0;
+      }
       return;
     }
     this.undoStack.push(command);
@@ -123,6 +159,20 @@ export class UndoManager {
     }
   }
 
+  /** Estimate the undo stack after a sequence of atomic transactions. */
+  preview(transactions: readonly UndoCost[] = []) {
+    return forecastUndo(this.undoStack, this.redoStack.length, this.enabled ? transactions : [], this.limit, this.budget);
+  }
+
+  /** Retained undo and redo payload, including the next reversal's scope. */
+  get usage() {
+    const next = this.undoStack.at(-1);
+    return {
+      ...sumCosts([...this.undoStack, ...this.redoStack].map(commandCost)),
+      nextCells: next && this.enabled ? commandCost(next).cells : 0,
+    };
+  }
+
   canUndo(): boolean {
     return this.enabled && this.undoStack.length > 0;
   }
@@ -131,39 +181,44 @@ export class UndoManager {
     return this.enabled && this.redoStack.length > 0;
   }
 
-  /** Undo the most recent command. Returns the undone command, or null. */
+  /** Undo the most recent command. Denied replay returns null and leaves both stacks intact. */
   undo(): Command | null {
     if (!this.enabled) {
       return null;
     }
-    const command = this.undoStack.pop();
+    const command = this.undoStack.at(-1);
     if (command === undefined) {
       return null;
     }
     const inverse = command.invert();
+    if (inverse.canApply !== undefined && !inverse.canApply()) return null;
+    this.undoStack.pop();
     inverse.apply();
     this.redoStack.push(command);
     return command;
   }
 
-  /** Redo the most recently undone command. Returns it, or null. */
+  /** Redo the most recently undone command. A denied command remains available for retry. */
   redo(): Command | null {
     if (!this.enabled) {
       return null;
     }
-    const command = this.redoStack.pop();
+    const command = this.redoStack.at(-1);
     if (command === undefined) {
       return null;
     }
+    if (command.canApply !== undefined && !command.canApply()) return null;
+    this.redoStack.pop();
     command.apply();
     this.undoStack.push(command);
     return command;
   }
 
-  /** Drop all history. */
+  /** Drop all history, including pending entries if data is replaced mid-transaction. */
   clear(): void {
     this.undoStack.length = 0;
     this.redoStack.length = 0;
+    this.batch = [];
   }
 
   get undoDepth(): number {

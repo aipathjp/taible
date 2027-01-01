@@ -52,6 +52,11 @@ export {
   HeaderModel,
   isGroup,
   type ColumnDef,
+  type CellPadding,
+  type VerticalAlign,
+  type PasteParser,
+  type ColumnCopyPolicy,
+  type CellCodec, type CellParseResult, type CodecOption, type InputReview,
   type ColumnGroupDef,
   type ColumnNode,
   type HeaderCell,
@@ -147,3 +152,31 @@ export {
 } from './persistent-state.js';
 export { detectSeries, extendSeries, type SeriesKind } from './fill-series.js';
 export { fillRegion, type FillDirection } from './fill-region.js';
+export {
+  parseDelimited,
+  parseTsv,
+  serializeDelimited,
+  serializeTsv,
+  type DelimitedOptions,
+} from './delimited.js';
+export { parseNumberInput } from './number-input.js';
+export {
+  ClipboardBudget,
+  ClipboardLimitError,
+  defaultClipboardLimits,
+  resolveClipboardLimits,
+  type ClipboardLimits,
+} from './clipboard-limits.js';
+export {
+  parseClipboard,
+  parseHtmlTable,
+  protectClipboardText,
+  toClipboardHtml,
+  toClipboardText,
+  type ClipboardMode,
+  type ClipboardReadOptions,
+  type ClipboardWriteOptions,
+} from './clipboard.js';
+export { planPivotAxes, type PivotAxisOptions, type PivotAxisPlan, type PivotBucket } from './pivot-plan.js';
+export { migrateHeaderMatrix, type HeaderIssue, type HeaderMigration, type MatrixHeader } from './header-matrix.js';
+export { cellHistoryCost, type UndoCost, type UndoBudget, type UndoForecast } from './undo-budget.js';

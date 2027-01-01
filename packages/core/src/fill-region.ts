@@ -103,7 +103,7 @@ export function fillRegion(
   }
 
   // A seed with no width produces nothing, consistently across both axes.
-  const width = Math.max(...seed.map((row) => row.length));
+  const width = seed.reduce((longest, row) => Math.max(longest, row.length), 0);
   if (width === 0) {
     return [];
   }

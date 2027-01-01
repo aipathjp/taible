@@ -210,3 +210,56 @@ describe('ValidationModel.subscribe', () => {
     expect(listener).not.toHaveBeenCalled();
   });
 });
+
+it('resolves dynamic validators behind explicit rules and records pre-commit rejection', async () => {
+  const model = new ValidationModel((row, col) => validators.list([row + col]));
+  expect(await model.validate(1, 2, 3)).toBe(true);
+  model.recordResult(1, 2, false);
+  expect(model.isInvalid(1, 2)).toBe(true);
+  model.setColumnValidator(2, validators.list([8]));
+  expect(await model.validate(1, 2, 8)).toBe(true);
+  expect(model.isInvalid(1, 2)).toBe(false);
+});
+
+it('ignores superseded checks without silencing unrelated cell warnings', async () => {
+  const model = new ValidationModel();
+  let finish!: (ok: boolean) => void;
+  const warn = vi.fn();
+  const pending: Validator = () => new Promise<boolean>(resolve => { finish = resolve; });
+  model.setColumnValidator(0, pending);
+  model.setColumnValidator(1, pending);
+  expect(model.rulesRevision).toBe(2);
+  const earlier = model.validate(2, 0, 1, warn);
+  const finishFirst = finish;
+  const independent = model.validate(2, 1, 2, warn);
+  const finishSecond = finish;
+  model.setColumnValidator(0, () => true);
+  expect(await model.validate(2, 0, 3, warn)).toBe(true);
+  finishSecond(false);
+  await independent;
+  expect(warn).toHaveBeenCalledOnce();
+  expect(model.getInvalid()).toEqual([{ row: 2, col: 1 }]);
+  model.setCellValidator(2, 0, pending);
+  const slow = model.validate(2, 0, 4, warn);
+  model.cancelPending(2, 0);
+  finish(false);
+  await slow;
+  expect(warn).toHaveBeenCalledOnce();
+  expect(model.isInvalid(2, 0)).toBe(false);
+  finishFirst(false);
+  await earlier;
+  expect(warn).toHaveBeenCalledOnce();
+});
+
+it('keeps rejection semantics for programmatic checks and fails closed for warning consumers', async () => {
+  const model = new ValidationModel();
+  const warn = vi.fn();
+  model.setColumnValidator(0, async () => { throw new Error('offline'); });
+  await expect(model.validate(0, 0, 1)).rejects.toThrow(/offline/);
+  const old = model.validate(0, 0, 2);
+  const latest = model.validate(0, 0, 3, warn);
+  await expect(old).rejects.toThrow(/offline/);
+  expect(await latest).toBe(false);
+  expect(warn).toHaveBeenCalledOnce();
+  expect(model.isInvalid(0, 0)).toBe(true);
+});
