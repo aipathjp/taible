@@ -52,8 +52,7 @@ export class NestedRowModel {
 
   /** Does the given physical row have at least one child? */
   isParent(row: number): boolean {
-    const children = this.childrenOf.get(row);
-    return children !== undefined && children.length > 0;
+    return this.childrenOf.has(row);
   }
 
   /** Nesting depth of a physical row: 0 for roots, `-1` if not in the tree. */
@@ -116,11 +115,7 @@ export class NestedRowModel {
   /** Add every descendant of `row` (not `row` itself) to `out`. */
   private collectDescendants(row: number, out: Set<number>): void {
     const children = this.childrenOf.get(row);
-    /* v8 ignore start -- defensive: every tree row has a children entry (leaves map to []), so this is never reached */
-    if (children === undefined) {
-      return;
-    }
-    /* v8 ignore stop */
+    if (children === undefined) return;
     for (const child of children) {
       out.add(child);
       this.collectDescendants(child, out);
@@ -138,11 +133,13 @@ export class NestedRowModel {
   private walk(nodes: readonly NestedRowNode[], depth: number): void {
     for (const node of nodes) {
       this.depth.set(node.row, depth);
-      const children = node.children ?? [];
-      this.childrenOf.set(
-        node.row,
-        children.map((child) => child.row),
-      );
+      const children = node.children;
+      // Only parents need an entry. Keep the last definition of repeated IDs.
+      if (!children?.length) {
+        this.childrenOf.delete(node.row);
+        continue;
+      }
+      this.childrenOf.set(node.row, children.map(child => child.row));
       this.walk(children, depth + 1);
     }
   }

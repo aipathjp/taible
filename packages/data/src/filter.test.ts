@@ -288,3 +288,17 @@ describe('FilterModel', () => {
     });
   });
 });
+
+it('preserves typed membership and match-none sets across filter changes', () => {
+  const model = new FilterModel();
+  const rows = ['0', 0, false, '', null];
+  const get = (row: number) => rows[row];
+  expect(model.has(0)).toBe(false);
+  model.set({ col: 0, conditions: [{ kind: 'in', values: [0, false, null] }] });
+  expect(model.has(0)).toBe(true);
+  expect(model.apply(rows.length, get)).toEqual([0, 3]);
+  model.set({ col: 0, conditions: [{ kind: 'in', values: [] }] });
+  expect(model.apply(rows.length, get)).toEqual([0, 1, 2, 3, 4]);
+  model.remove(0);
+  expect(model.has(0)).toBe(false);
+});

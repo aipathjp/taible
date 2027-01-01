@@ -8,43 +8,80 @@
  * hidden set, and the rest of Taible only ever asks "what physical index sits
  * at visual position N?" (and vice versa).
  *
- * Internals:
- * - `order` is an array of physical indices in *visual order*, INCLUDING hidden
- *   ones. Keeping hidden indices in `order` makes the order stable across
- *   hide/unhide cycles (an unhidden row reappears where it was, not at the end).
- * - `hidden` is a Set of physical indices currently hidden.
- * - The visual→physical and physical→visual lookup arrays are cached and rebuilt
- *   lazily behind a `dirty` flag so lookups are O(1).
+ * Natural order needs just a count. A permutation includes hidden items so
+ * showing them again restores their positions. Sparse gaps in natural order
+ * are searched directly. Dense filters and reorders use lazy lookup arrays.
  *
- * Every mutation marks the caches dirty and notifies subscribers.
+ * Every mutation invalidates the caches and notifies subscribers.
  */
 
-export class IndexMapper {
-  /** Physical indices in visual order, including hidden ones. */
-  private order: number[] = [];
-  /** Physical indices that are currently hidden. */
-  private readonly hidden = new Set<number>();
+const maxLength = 0xffff_ffff;
 
-  /** Cache: visible visual position -> physical index. */
-  private visibleToPhysical: number[] = [];
-  /** Cache: physical index -> visible visual position (or -1 if hidden). */
-  private physicalToVisual: number[] = [];
-  private dirty = true;
+interface VisibleRun {
+  start: number;
+  end: number;
+  skipped: number;
+}
+
+function checkedLength(length: number): number {
+  if (!Number.isInteger(length) || length < 0 || length > maxLength) {
+    throw new RangeError(`Invalid index count: ${length}`);
+  }
+  return length + 0; // Match Array.length for -0.
+}
+
+function validIndex(index: number, length: number): boolean {
+  return Number.isInteger(index) && index >= 0 && index < length;
+}
+
+function compact(order: number[]): number[] | undefined {
+  return order.every((p, i) => Object.is(p, i)) ? undefined : order;
+}
+
+/** In visual space gap i has shifted left by i earlier gaps. Adjacent
+ * hidden items share a boundary. */
+function gapBoundary(gaps: number[], i: number, visual: boolean): number {
+  return gaps[i]! - (visual ? i : 0);
+}
+
+/** Check a neighboring run first, then use an upper bound for jumps. */
+function gapCount(gaps: number[], index: number, visual: boolean, hint = 0): number {
+  if ((hint === 0 || gapBoundary(gaps, hint - 1, visual) <= index) &&
+      (hint === gaps.length || gapBoundary(gaps, hint, visual) > index)) return hint;
+  let lo = 0;
+  let hi = gaps.length;
+  while (lo < hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    if (gapBoundary(gaps, mid, visual) <= index) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+export class IndexMapper {
+  private count: number;
+  /** Physical indices in visual order, including hidden ones. Absent for identity. */
+  private order?: number[];
+  private hidden = new Set<number>();
+
+  private sparse?: { gaps: number[]; forward: VisibleRun; reverse: VisibleRun };
+  private visibleToPhysical?: number[];
+  private physicalToVisual?: number[];
 
   private readonly listeners = new Set<() => void>();
 
   constructor(length: number) {
-    this.initIdentity(length);
+    this.count = checkedLength(length);
   }
 
   /** Total physical count (including hidden). */
   get length(): number {
-    return this.order.length;
+    return this.count;
   }
 
   /** Number of not-hidden indices. */
   get visibleCount(): number {
-    return this.order.length - this.hidden.size;
+    return this.count - this.hidden.size;
   }
 
   /**
@@ -52,11 +89,10 @@ export class IndexMapper {
    * Returns -1 if `visual` is out of range.
    */
   getPhysicalIndex(visual: number): number {
-    this.rebuild();
-    if (visual < 0 || visual >= this.visibleToPhysical.length) {
-      return -1;
-    }
-    return this.visibleToPhysical[visual]!;
+    if (!validIndex(visual, this.visibleCount)) return -1;
+    if (!this.hidden.size) return this.order?.[visual] ?? visual + 0;
+    if (this.sparseGaps()) return this.sparseIndex(visual, true);
+    return this.visibleOrder()[visual]!;
   }
 
   /**
@@ -64,9 +100,14 @@ export class IndexMapper {
    * Returns -1 if the physical index is hidden or out of range.
    */
   getVisualIndex(physical: number): number {
-    this.rebuild();
-    if (physical < 0 || physical >= this.physicalToVisual.length) {
-      return -1;
+    if (!validIndex(physical, this.count)) return -1;
+    if (this.order === undefined && !this.hidden.size) return physical + 0;
+    if (this.sparseGaps()) return this.sparseIndex(physical, false);
+    if (!this.physicalToVisual) {
+      const visible = this.hidden.size ? this.visibleOrder() : this.order!;
+      const inverse = new Array<number>(this.count).fill(-1);
+      for (let v = 0; v < visible.length; v++) inverse[visible[v]!] = v;
+      this.physicalToVisual = inverse;
     }
     return this.physicalToVisual[physical]!;
   }
@@ -82,7 +123,7 @@ export class IndexMapper {
    */
   setHidden(physical: number[], hidden: boolean): void {
     for (const p of physical) {
-      if (p < 0 || p >= this.order.length) {
+      if (!validIndex(p, this.count)) {
         continue;
       }
       if (hidden) {
@@ -101,13 +142,16 @@ export class IndexMapper {
 
   /** Physical indices in visual order, excluding hidden ones. */
   getVisibleIndexes(): number[] {
-    this.rebuild();
-    return [...this.visibleToPhysical];
+    if (!this.hidden.size) return this.getOrder();
+    return this.sparseGaps() ? this.buildVisible() : this.visibleOrder().slice();
   }
 
   /** Physical indices in visual order, including hidden ones. */
   getOrder(): number[] {
-    return [...this.order];
+    if (this.order) return this.order.slice();
+    const result = new Array<number>(this.count);
+    for (let i = 0; i < result.length; i++) result[i] = i;
+    return result;
   }
 
   /**
@@ -119,9 +163,11 @@ export class IndexMapper {
    * notify.
    */
   move(fromVisual: number, count: number, toVisual: number): void {
-    this.rebuild();
-    const visibleCount = this.visibleToPhysical.length;
+    const visibleCount = this.visibleCount;
     if (
+      !Number.isInteger(fromVisual) ||
+      !Number.isInteger(count) ||
+      !Number.isInteger(toVisual) ||
       count <= 0 ||
       fromVisual < 0 ||
       fromVisual + count > visibleCount ||
@@ -138,26 +184,27 @@ export class IndexMapper {
     }
 
     // Translate the visible run + target into positions within `order`.
-    const movedPhysical = this.visibleToPhysical.slice(fromVisual, fromVisual + count);
+    const movedPhysical = new Array<number>(count);
+    for (let i = 0; i < count; i++) movedPhysical[i] = this.getPhysicalIndex(fromVisual + i);
     const moved = new Set(movedPhysical);
-    // Physical index that the target visual position currently sits *before*;
-    // undefined means "append after the last visible item".
-    const targetPhysical = toVisual < visibleCount ? this.visibleToPhysical[toVisual]! : undefined;
+    // A target just past the last visible item maps to -1 and appends.
+    const targetPhysical = this.getPhysicalIndex(toVisual);
 
-    const remaining = this.order.filter((p) => !moved.has(p));
     const result: number[] = [];
     let inserted = false;
-    for (const p of remaining) {
+    for (let i = 0; i < this.count; i++) {
+      const p = this.order?.[i] ?? i;
+      if (moved.has(p)) continue;
       if (!inserted && p === targetPhysical) {
-        result.push(...movedPhysical);
+        for (const index of movedPhysical) result.push(index);
         inserted = true;
       }
       result.push(p);
     }
     if (!inserted) {
-      result.push(...movedPhysical);
+      for (const index of movedPhysical) result.push(index);
     }
-    this.order = result;
+    this.order = compact(result);
     this.markDirtyAndEmit();
   }
 
@@ -167,20 +214,29 @@ export class IndexMapper {
    * preserved. Throws RangeError on a malformed permutation.
    */
   setOrder(physicalOrder: number[]): void {
-    const n = this.order.length;
+    const n = this.count;
     if (physicalOrder.length !== n) {
       throw new RangeError(
         `setOrder expected a permutation of length ${n}, got length ${physicalOrder.length}`,
       );
     }
-    const seen = new Set<number>();
-    for (const p of physicalOrder) {
-      if (!Number.isInteger(p) || p < 0 || p >= n || seen.has(p)) {
+    const seen = new Uint8Array(n);
+    const next = new Array<number>(n);
+    for (let i = 0; i < n; i++) {
+      const p = physicalOrder[i]!;
+      if (!validIndex(p, n) || seen[p]) {
         throw new RangeError(`setOrder requires a permutation of 0..${n - 1}, got invalid entry ${p}`);
       }
-      seen.add(p);
+      seen[p] = 1;
+      next[i] = p;
     }
-    this.order = [...physicalOrder];
+    this.order = compact(next);
+    this.markDirtyAndEmit();
+  }
+
+  /** Restore physical order without changing which items are hidden. */
+  resetOrder(): void {
+    this.order = undefined;
     this.markDirtyAndEmit();
   }
 
@@ -199,32 +255,29 @@ export class IndexMapper {
       this.markDirtyAndEmit();
       return;
     }
-    const n = this.order.length;
+    const n = this.count;
     const at = Math.max(0, Math.min(atPhysical, n));
-
-    // Shift hidden physical indices that are at/after the insertion point.
-    const shiftedHidden = new Set<number>();
-    for (const p of this.hidden) {
-      shiftedHidden.add(p >= at ? p + count : p);
-    }
-    this.hidden.clear();
-    for (const p of shiftedHidden) {
-      this.hidden.add(p);
+    if (!Number.isInteger(at) || !Number.isSafeInteger(count) || count + n > maxLength) {
+      throw new RangeError('Invalid insertion position or resulting array length');
     }
 
-    // Shift order entries, then splice the new physical indices in at the visual
-    // slot occupied by the first shifted entry (or append if inserting at end).
-    const shiftedOrder = this.order.map((p) => (p >= at ? p + count : p));
-    const newIndices: number[] = [];
-    for (let i = 0; i < count; i++) {
-      newIndices.push(at + i);
+    if (this.order) {
+      // Avoid passing a large inserted range as splice arguments.
+      const position = at === n ? n : this.order.indexOf(at);
+      const next = new Array<number>(n + count);
+      for (let i = 0; i < n; i++) {
+        const p = this.order[i]!;
+        next[i < position ? i : i + count] = p >= at ? p + count : p;
+      }
+      for (let i = 0; i < count; i++) next[position + i] = at + i;
+      this.order = compact(next);
     }
-    let insertPos = shiftedOrder.findIndex((p) => p === at + count);
-    if (insertPos === -1) {
-      insertPos = shiftedOrder.length;
+    if (this.hidden.size) {
+      const shifted = new Set<number>();
+      for (const p of this.hidden) shifted.add(p >= at ? p + count : p);
+      this.hidden = shifted;
     }
-    shiftedOrder.splice(insertPos, 0, ...newIndices);
-    this.order = shiftedOrder;
+    this.count += count;
     this.markDirtyAndEmit();
   }
 
@@ -237,7 +290,7 @@ export class IndexMapper {
   remove(physical: number[]): void {
     const toRemove = new Set<number>();
     for (const p of physical) {
-      if (p >= 0 && p < this.order.length) {
+      if (validIndex(p, this.count)) {
         toRemove.add(p);
       }
     }
@@ -246,37 +299,27 @@ export class IndexMapper {
       return;
     }
 
-    // Build a renumber map: surviving physical index -> new index.
-    const remap = new Map<number, number>();
-    let next = 0;
-    for (let p = 0; p < this.order.length; p++) {
-      if (!toRemove.has(p)) {
-        remap.set(p, next++);
+    // Natural order survives removal. Only existing entries need renumbering.
+    if (this.order || this.hidden.size) {
+      const renumber = this.renumberAfter(toRemove);
+      if (this.order) {
+        this.order = compact(this.order.filter(p => !toRemove.has(p)).map(renumber));
       }
-    }
-
-    this.order = this.order
-      .filter((p) => !toRemove.has(p))
-      .map((p) => remap.get(p)!);
-
-    const survivingHidden: number[] = [];
-    for (const p of this.hidden) {
-      if (!toRemove.has(p)) {
-        survivingHidden.push(remap.get(p)!);
+      const survivors = new Set<number>();
+      for (const p of this.hidden) {
+        if (!toRemove.has(p)) survivors.add(renumber(p));
       }
+      this.hidden = survivors;
     }
-    this.hidden.clear();
-    for (const p of survivingHidden) {
-      this.hidden.add(p);
-    }
-
+    this.count -= toRemove.size;
     this.markDirtyAndEmit();
   }
 
   /** Reset to the identity order of a new length, with nothing hidden. */
   reset(length: number): void {
-    this.initIdentity(length);
-    this.markDirtyAndEmit();
+    this.count = checkedLength(length);
+    this.hidden.clear();
+    this.resetOrder();
   }
 
   /** Subscribe to mutations. Returns an unsubscribe function. */
@@ -287,38 +330,64 @@ export class IndexMapper {
     };
   }
 
-  /** Establish the identity order `0..length-1` with nothing hidden. */
-  private initIdentity(length: number): void {
-    if (length < 0) {
-      throw new RangeError(`length must be >= 0, got ${length}`);
-    }
-    this.order = new Array<number>(length);
-    for (let i = 0; i < length; i++) {
-      this.order[i] = i;
-    }
-    this.hidden.clear();
-    this.dirty = true;
+  /** Bound the sparse index to one entry per 32 source items. A dense
+   * filter uses constant-time cached lookups for repeated cell reads. */
+  private sparseGaps(): boolean {
+    return this.order === undefined && this.hidden.size * 32 <= this.count;
   }
 
-  /** Rebuild the lookup caches if dirty. */
-  private rebuild(): void {
-    if (!this.dirty) {
-      return;
+  /** A contiguous run of visible items shares an offset. Cache the last
+   * run in each direction so interleaved scans only search at gaps. */
+  private sparseIndex(index: number, visual: boolean): number {
+    const sparse = this.sparse ??= {
+      gaps: this.getHidden(),
+      forward: { start: 0, end: 0, skipped: 0 },
+      reverse: { start: 0, end: 0, skipped: 0 },
+    };
+    const span = visual ? sparse.forward : sparse.reverse;
+    const physical = visual ? index + span.skipped : index;
+    if (physical < span.start || physical >= span.end) {
+      const neighbor = span.skipped + (physical < span.start ? -1 : 1);
+      span.skipped = gapCount(sparse.gaps, index, visual, neighbor);
+      span.start = span.skipped === 0 ? 0 : sparse.gaps[span.skipped - 1]! + 1;
+      span.end = sparse.gaps[span.skipped] ?? this.count;
     }
-    this.physicalToVisual = new Array<number>(this.order.length).fill(-1);
-    this.visibleToPhysical = [];
-    for (const physical of this.order) {
-      if (this.hidden.has(physical)) {
-        continue;
-      }
-      this.physicalToVisual[physical] = this.visibleToPhysical.length;
-      this.visibleToPhysical.push(physical);
+    if (visual) return index + span.skipped;
+    // A hidden physical index falls just before the following visible run.
+    return index < span.start ? -1 : index + 0 - span.skipped;
+  }
+
+  private buildVisible(): number[] {
+    const visible = new Array<number>(this.visibleCount);
+    let position = 0;
+    for (let i = 0; i < this.count; i++) {
+      const p = this.order?.[i] ?? i;
+      if (!this.hidden.has(p)) visible[position++] = p;
     }
-    this.dirty = false;
+    return visible;
+  }
+
+  private visibleOrder(): number[] {
+    return this.visibleToPhysical ??= this.buildVisible();
+  }
+
+  private renumberAfter(removed: Set<number>): (physical: number) => number {
+    if (this.sparseGaps()) {
+      const gaps = [...removed].sort((a, b) => a - b);
+      return p => p - gapCount(gaps, p, false);
+    }
+    const remap = new Array<number>(this.count);
+    let next = 0;
+    for (let p = 0; p < this.count; p++) {
+      if (!removed.has(p)) remap[p] = next++;
+    }
+    return p => remap[p]!;
   }
 
   private markDirtyAndEmit(): void {
-    this.dirty = true;
+    this.sparse = undefined;
+    this.visibleToPhysical = undefined;
+    this.physicalToVisual = undefined;
     for (const listener of [...this.listeners]) {
       listener();
     }

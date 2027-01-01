@@ -157,3 +157,22 @@ describe('NestedRowModel', () => {
     expect(listener).toHaveBeenCalledTimes(3);
   });
 });
+
+describe('child lists and leaves', () => {
+  it('keeps depth and visibility for leaves while replacing formerly populated parents', () => {
+    const tree = new NestedRowModel([{ row: 0, children: [
+      { row: 4 }, { row: 9, children: [] }, { row: 12, children: [{ row: 28 }] },
+    ] }]);
+    tree.setCollapsed(0, true);
+    expect(tree.hiddenRows()).toEqual([4, 9, 12, 28]);
+    expect(tree.getDepth(28)).toBe(2);
+    expect(tree.isParent(4)).toBe(false);
+    expect(tree.isParent(9)).toBe(false);
+    tree.setTree([{ row: 0, children: [{ row: 12, children: [] }] }]);
+    tree.toggle(12);
+    expect(tree.hiddenRows()).toEqual([]);
+    expect(tree.getDepth(12)).toBe(1);
+    tree.toggle(0);
+    expect(tree.hiddenRows()).toEqual([12]);
+  });
+});

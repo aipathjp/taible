@@ -165,3 +165,61 @@ describe('DataView', () => {
     expect(listener).toHaveBeenCalledTimes(3);
   });
 });
+
+describe('clearing the row sort', () => {
+  it('preserves filtered and manually hidden rows and notifies in mapper-then-view order', () => {
+    const view = new DataView(5, 2);
+    const getValue = makeAccessor([[30], [10], [20], [30], [5]]);
+    view.rows.setHidden([3], true);
+    view.cols.move(0, 1, 2);
+    view.applyFilter(getValue, [{ col: 0, conditions: [{ kind: 'gte', value: 10 }] }]);
+    view.applySort(getValue, [{ col: 0, direction: 'asc' }]);
+    expect(view.rows.getVisibleIndexes()).toEqual([1, 2, 0]);
+    const events: string[] = [];
+    const off = view.rows.subscribe(() => events.push('rows ' + view.rows.getVisibleIndexes().join(',')));
+    const stop = view.subscribe(() => events.push('view ' + view.toPhysical(0, 0).row));
+    const unused = vi.fn();
+    view.applySort(unused, []);
+    view.applySort(unused, Object.freeze([]));
+    expect(unused).not.toHaveBeenCalled();
+    expect(events).toEqual(['rows 0,1,2', 'view 0', 'rows 0,1,2', 'view 0']);
+    expect(view.cols.getOrder()).toEqual([1, 0]);
+    expect(view.rows.getHidden()).toEqual([3, 4]);
+    off();
+    stop();
+    view.applyFilter(getValue, []);
+    expect(view.rows.getVisibleIndexes()).toEqual([0, 1, 2, 4]);
+    view.applyFilter(getValue, [{ col: 0, conditions: [{ kind: 'lt', value: 20 }] }]);
+    expect(view.rows.getVisibleIndexes()).toEqual([1, 4]);
+    expect(events).toHaveLength(4);
+  });
+
+  it('requires an ordinary empty list even when no sort keys would be read', () => {
+    const view = new DataView(2, 1);
+    view.rows.setOrder([1, 0]);
+    const event = vi.fn();
+    view.rows.subscribe(event);
+    view.subscribe(event);
+    const read = vi.fn();
+    const extra = Object.defineProperty([], 'invalid', { get: read });
+    expect(() => view.applySort(read, extra)).toThrow(TypeError);
+    const wrong = Object.defineProperty({}, 'length', { get: read });
+    expect(() => view.applySort(read, wrong as SortConfig[])).toThrow(TypeError);
+    expect(read).not.toHaveBeenCalled();
+    expect(event).not.toHaveBeenCalled();
+    expect(view.rows.getOrder()).toEqual([1, 0]);
+  });
+
+  it('restores physical order without enumerating rows on a very large view', () => {
+    const size = 0xffff_ffff;
+    const view = new DataView(size, 25);
+    view.rows.setHidden([0, 5], true);
+    const value = vi.fn();
+    view.applySort(value, []);
+    expect(view.toPhysical(size - 3, 24)).toEqual({ row: size - 1, col: 24 });
+    view.rows.setHidden([0, 5], false);
+    view.applySort(value, []);
+    expect(view.toPhysical(size - 1, 24)).toEqual({ row: size - 1, col: 24 });
+    expect(value).not.toHaveBeenCalled();
+  });
+});
