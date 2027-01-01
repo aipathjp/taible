@@ -9,7 +9,7 @@ interactive.
 
 ## What the benchmark measures
 
-[`packages/react/bench/bench.mjs`](../packages/react/bench/bench.mjs) is a
+[`packages/react/bench/bench.mjs`](https://github.com/aipathjp/taible/blob/main/packages/react/bench/bench.mjs) is a
 runnable Node ESM script (intentionally **not** a `*.ts` under `src/**`, so it is
 excluded from coverage and from Vitest). It exercises the real published API,
 resolved from each package's built `dist`:

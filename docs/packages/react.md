@@ -1,6 +1,6 @@
 # @ai-path/tb-react
 
-The canvas-rendered, virtualized React data grid. <LatticaGrid> is a thin view over a headless GridController; the cell body paints on a single <canvas> while headers and the editor stay in the DOM for accessibility and IME-aware input.
+The canvas-rendered, virtualized React data grid. `<LatticaGrid>` is a thin view over a headless `GridController`. The cell body paints on a single `<canvas>` while headers and the editor stay in the DOM for accessibility and IME-aware input.
 
 This package is part of the [Taible](/) monorepo. The full, canonical reference
 lives in the package README in the source tree:
