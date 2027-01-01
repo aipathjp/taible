@@ -1,0 +1,18 @@
+export const styles = [
+  '.st-page{max-width:1120px;margin:auto;padding:clamp(12px,3vw,36px);font-size:14px;color:#173148;line-height:1.6;overflow-wrap:anywhere}',
+  '.st-page header small{color:#126450;font-size:13px;letter-spacing:.1em}.st-page h1{font-size:clamp(23px,3vw,32px);margin:4px 0}',
+  '.st-page p{font-size:13px;color:#445969;margin:10px 0}.st-page h2{font-size:18px;margin:0 0 12px}',
+  '.st-controls,.st-result{padding:clamp(12px,2vw,24px);border:1px solid #cad9df;border-radius:14px;margin:18px 0}',
+  '.st-fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,164px),1fr));gap:14px}',
+  '.st-fields label{display:grid;gap:4px;font-weight:600}',
+  '.st-actions{display:flex;flex-wrap:wrap;gap:10px 20px;align-items:center;margin:14px 0}',
+  '.st-actions strong{font-size:22px;font-variant-numeric:tabular-nums}',
+  '.st-page :is(.st-fields,.st-actions) :is(input:not([type=checkbox]),button,select){font:inherit;padding:8px 12px;color:#173148;background:white;border:1px solid #b6c9d2;box-sizing:border-box;border-radius:8px;min-width:0;max-width:100%}',
+  '.st-page .st-actions button{cursor:pointer;font-weight:600}.st-page .st-actions .st-primary{background:#146657;color:#fff;border-color:#146657}',
+  '.st-page button:disabled{opacity:.55;cursor:default}.st-page [role=status]{color:#155e4c;font-weight:600}',
+  '.st-options{padding:10px 0;border-top:1px solid #d3e1e3}.st-options summary{cursor:pointer;font-weight:600;color:#126450}',
+  '.st-options input,.st-options textarea{max-width:100%;box-sizing:border-box}.st-options textarea{display:block;width:100%;margin-top:12px;padding:10px;border-radius:8px;border:1px solid #97aab8}',
+  '.st-controls table{width:100%;table-layout:fixed;border-collapse:collapse;font-size:13px;overflow-wrap:anywhere;margin-top:12px}.st-controls th,.st-controls td{padding:8px;border-bottom:1px solid #d4e0e4;text-align:left}',
+  '.st-preview{border-left:3px solid #146657;background:#eff9f4;margin:12px 0;padding:14px}.st-controls [role=alert]{color:#9c2618;font-weight:600}',
+  '@media print{.st-page .st-controls,.st-page .st-actions button{display:none}.st-page .st-result{border:0;padding:0}}',
+].join('');
