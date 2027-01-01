@@ -243,3 +243,25 @@ describe('FillRule type usage', () => {
     expect(outputs).toEqual(['a,b', 'A,B', 'a,b', 'pa,b', 'a,bs', 'a']);
   });
 });
+
+describe('checking the complete transformation before filling', () => {
+  it('verifies both candidates on empty inputs, repeated content and supplementary characters', () => {
+    expect(inferRule([{ input: '', output: '箱' }, { input: 'A', output: '箱A' }]))
+      .toEqual({ kind: 'prefix', text: '箱' });
+    expect(inferRule([{ input: '', output: '📦' }, { input: 'B', output: 'B📦' }]))
+      .toEqual({ kind: 'suffix', text: '📦' });
+    expect(inferRule([{ input: 'x', output: 'xx' }, { input: 'y', output: 'yx' }]))
+      .toEqual({ kind: 'suffix', text: 'x' });
+    expect(inferRule([{ input: 'a', output: 'ba' }, { input: 'c', output: 'cd' }])).toBeNull();
+  });
+
+  it('rejects holes and malformed examples instead of contacting the provider', async () => {
+    const sparse = new Array<FillExample>(2);
+    sparse[0] = { input: 'a', output: 'A' };
+    const client = new AIClient(new MockProvider());
+    await expect(smartFill(sparse, ['b'], client)).rejects.toThrow('input and output');
+    await expect(smartFill(JSON.parse('[{"input":"ab","output":null}]'), ['cd'], client))
+      .rejects.toThrow('input and output');
+    expect(client.getCallCount()).toBe(0);
+  });
+});

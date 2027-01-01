@@ -222,3 +222,26 @@ describe('InferredType exhaustiveness', () => {
     }
   });
 });
+
+describe('normalization and partial datasets', () => {
+  it('normalizes only full-width digits and uses identical date limits for both entry points', () => {
+    expect(inferCellType('　')).toBe('empty');
+    expect(inferCellType('０')).toBe('integer');
+    expect(normalizeValue(' ０００２/１/３ ', 'date')).toBe('0002-01-03');
+    expect(inferCellType('０００２/１/３')).toBe('date');
+    expect(normalizeValue(' ２０２６/２/０ ', 'date')).toBe('2026/2/0');
+    expect(inferCellType('２０２６/２/０')).toBe('string');
+    expect(normalizeValue('📦１２🚚', 'date')).toBe('📦12🚚');
+    expect(inferCellType('２０２６/２/')).toBe('string');
+  });
+
+  it('preserves the original row addresses without grouping absent rows as empty records', () => {
+    const rows = new Array<string[]>(7);
+    rows[1] = ['９９９'];
+    rows[3] = [''];
+    rows[4] = ['999'];
+    rows[5] = ['a'];
+    expect(detectDuplicateRows(rows)).toEqual([[1, 4], [3, 5]]);
+    expect(detectDuplicateRows(new Array<string[]>(3))).toEqual([]);
+  });
+});

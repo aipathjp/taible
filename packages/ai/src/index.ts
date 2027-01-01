@@ -75,3 +75,32 @@ export {
   type StepExecutor,
   type PlanResult,
 } from './workflow.js';
+export type { TableProposalScope, TableProposal, TableSettings, TableAnalysisPlan } from './table-policy.js';
+export {
+  proposeTable,
+  validateTableProposal,
+  previewTableProposal,
+  type TableChange,
+  type TablePreview,
+} from './table-proposal.js';
+export { analyzeTable, type TableAnalysis, type TableAnalysisLimits } from './table-analysis.js';
+export {
+  lookupMetricTerms, measureMetric, metricShare,
+  type MetricTerm, type MetricDefinition, type MetricTimeAxis, type MetricAggregation, type MetricReason,
+  type MetricNumber, type MetricValue, type MetricRecord,
+} from './metric.js';
+export {
+  analyzeMetric, inspectMetric, metricCell, type MetricPeriod, type MetricQuery, type MetricSource,
+  type MetricPeriods, type MetricReport, type MetricSelection,
+} from './metric-report.js';
+export {
+  metricEvidence, verifyMetricExplanation, requestMetricExplanation, planMetricExecution,
+  type MetricEvidence, type MetricExplanation, type MetricExecution, type MetricFact,
+} from './metric-evidence.js';
+export {
+  TableApproval, type TableApprovalOptions, type TableAuthority, type TableDecision, type TableReview,
+} from './table-approval.js';
+export {
+  TableAdvisor, advisorLimits, type AdvisorLimits, type AdvisorProfile, type AdvisorRequest,
+  type AdvisorRoute, type AdvisorPreferences,
+} from './table-advisor.js';

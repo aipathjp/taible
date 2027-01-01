@@ -50,68 +50,14 @@ function fitsAll(rule: FillRule, examples: readonly FillExample[]): boolean {
   return examples.every((ex) => applyRule(rule, ex.input) === ex.output);
 }
 
-/**
- * Try to derive a single prefix that turns each input into its output, i.e.
- * every output equals `text + input`. Returns the rule when consistent across
- * all examples, otherwise `null`.
- */
-function inferPrefix(examples: readonly FillExample[]): FillRule | null {
-  let text: string | null = null;
-  for (const ex of examples) {
-    if (!ex.output.endsWith(ex.input)) {
-      return null;
-    }
-    const candidate = ex.output.slice(0, ex.output.length - ex.input.length);
-    if (text === null) {
-      text = candidate;
-    } else if (text !== candidate) {
-      return null;
-    }
-  }
-  // A non-empty example set with an empty prefix is just identity; the
-  // identity rule (tried earlier) already owns that case, so by the time we get
-  // here `text` is a non-empty string. The guard below is defensive.
-  /* v8 ignore start -- empty/null prefix is owned by identity, unreachable here */
-  if (text === null || text === '') {
-    return null;
-  }
-  /* v8 ignore stop */
-  const rule: FillRule = { kind: 'prefix', text };
-  // A consistent prefix necessarily reproduces every example, so fitsAll is
-  // always true here; the re-check is a belt-and-braces guard.
-  /* v8 ignore start -- fitsAll is always true for a consistent prefix */
-  return fitsAll(rule, examples) ? rule : null;
-  /* v8 ignore stop */
-}
-
-/**
- * Try to derive a single suffix that turns each input into its output, i.e.
- * every output equals `input + text`.
- */
-function inferSuffix(examples: readonly FillExample[]): FillRule | null {
-  let text: string | null = null;
-  for (const ex of examples) {
-    if (!ex.output.startsWith(ex.input)) {
-      return null;
-    }
-    const candidate = ex.output.slice(ex.input.length);
-    if (text === null) {
-      text = candidate;
-    } else if (text !== candidate) {
-      return null;
-    }
-  }
-  // As with prefixes, an empty suffix means identity, already handled earlier.
-  /* v8 ignore start -- empty/null suffix is owned by identity, unreachable here */
-  if (text === null || text === '') {
-    return null;
-  }
-  /* v8 ignore stop */
-  const rule: FillRule = { kind: 'suffix', text };
-  // A consistent suffix necessarily reproduces every example.
-  /* v8 ignore start -- fitsAll is always true for a consistent suffix */
-  return fitsAll(rule, examples) ? rule : null;
-  /* v8 ignore stop */
+/** Infer candidates once. Verify their complete output, including the first example. */
+function inferAffix(first: FillExample, examples: readonly FillExample[]): FillRule | null {
+  const length = first.output.length - first.input.length;
+  if (length <= 0) return null;
+  const prefix: FillRule = { kind: 'prefix', text: first.output.slice(0, length) };
+  if (fitsAll(prefix, examples)) return prefix;
+  const suffix: FillRule = { kind: 'suffix', text: first.output.slice(-length) };
+  return fitsAll(suffix, examples) ? suffix : null;
 }
 
 /**
@@ -119,16 +65,10 @@ function inferSuffix(examples: readonly FillExample[]): FillRule | null {
  * a fixed index. Separators and indices are searched in a stable order and the
  * first combination consistent with every example wins.
  */
-function inferSplitField(examples: readonly FillExample[]): FillRule | null {
+function inferSplitField(first: FillExample, examples: readonly FillExample[]): FillRule | null {
   for (const sep of SPLIT_SEPARATORS) {
     // Only consider separators that actually appear in the first input, so we
     // don't manufacture a degenerate single-part split.
-    const first = examples[0];
-    /* v8 ignore start -- inferRule guards against an empty example set */
-    if (first === undefined) {
-      continue;
-    }
-    /* v8 ignore stop */
     const parts = first.input.split(sep);
     if (parts.length < 2) {
       continue;
@@ -150,7 +90,15 @@ function inferSplitField(examples: readonly FillExample[]): FillRule | null {
  * empty example set, which is unconstrained and so inferable as nothing).
  */
 export function inferRule(examples: readonly FillExample[]): FillRule | null {
-  if (examples.length === 0) {
+  // Array.every skips holes. Reject malformed examples before testing a
+  // candidate or passing anything to a provider on the fallback path.
+  for (const sample of examples) {
+    if (typeof sample?.input !== 'string' || typeof sample.output !== 'string') {
+      throw new TypeError('Expected an input and output string for every example');
+    }
+  }
+  const first = examples[0];
+  if (first === undefined) {
     return null;
   }
 
@@ -169,17 +117,7 @@ export function inferRule(examples: readonly FillExample[]): FillRule | null {
     return lower;
   }
 
-  const prefix = inferPrefix(examples);
-  if (prefix !== null) {
-    return prefix;
-  }
-
-  const suffix = inferSuffix(examples);
-  if (suffix !== null) {
-    return suffix;
-  }
-
-  return inferSplitField(examples);
+  return inferAffix(first, examples) ?? inferSplitField(first, examples);
 }
 
 /** Apply a {@link FillRule} to a single input string. */
