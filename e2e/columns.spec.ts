@@ -1,4 +1,5 @@
 import { expect, test } from '@playwright/test';
+import { copySelectedCell, enableClipboardReadback } from './clipboard';
 
 // "Col 1" exactly — a bare substring would also match "Col 10".."Col 19".
 const firstColumnHeader = (page: import('@playwright/test').Page) =>
@@ -44,16 +45,15 @@ test.describe('Column settings playground', () => {
 });
 
 test.describe('Data ops display toggles', () => {
-  test.beforeEach(async ({ context, page }) => {
-    await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+  test.beforeEach(async ({ page }) => {
+    await enableClipboardReadback(page);
     await page.goto('/data-ops');
     await expect(page.getByRole('heading', { name: 'Sort / Filter / Find' })).toBeVisible();
   });
 
   const copyFirstRegion = async (page: import('@playwright/test').Page): Promise<string> => {
     await page.getByTestId('lattica-grid').click({ position: { x: 60, y: 40 } });
-    await page.keyboard.press(process.platform === 'darwin' ? 'Meta+C' : 'Control+C');
-    return page.evaluate(() => navigator.clipboard.readText());
+    return copySelectedCell(page.getByTestId('lattica-grid'));
   };
 
   test('sort icons can be hidden while header-click sorting still works', async ({ page }) => {

@@ -8,8 +8,8 @@
 import { useEffect, useRef, type ReactElement } from 'react';
 import { layoutChart, type ChartSpec } from '@ai-path/tb-core';
 import { resolveTheme, type GridTheme } from './theme.js';
-import { paintChart } from './chart-painter.js';
-import type { Canvas2D } from './painter.js';
+import { paintWithLegend, positionLegend } from './chart-painter.js';
+import { canvasTarget } from './canvas-target.js';
 
 export interface LatticaChartProps {
   spec: Omit<ChartSpec, 'width' | 'height'>;
@@ -25,27 +25,19 @@ export function LatticaChart(props: LatticaChartProps): ReactElement {
   const canvasRef = useRef<HTMLCanvasElement>(null);
 
   useEffect(() => {
-    const canvas = canvasRef.current;
-    /* v8 ignore start -- canvas ref is always attached after mount */
-    if (canvas === null) {
-      return;
-    }
-    /* v8 ignore stop */
-    const ctx = canvas.getContext('2d') as Canvas2D | null;
-    /* v8 ignore start -- a 2D context is always available in supported envs */
-    if (ctx === null) {
-      return;
-    }
-    /* v8 ignore stop */
-    /* v8 ignore start -- device pixel ratio is environment-dependent glue */
-    const dpr = (typeof window !== 'undefined' && window.devicePixelRatio) || 1;
-    /* v8 ignore stop */
+    const target = canvasTarget(canvasRef.current);
+    if (!target) return;
+    const { canvas, ctx, dpr } = target;
     canvas.width = Math.round(width * dpr);
     canvas.height = Math.round(height * dpr);
     canvas.style.width = `${width}px`;
     canvas.style.height = `${height}px`;
-    const layout = layoutChart({ ...spec, width, height });
-    paintChart(ctx, layout, theme, { width, height, dpr });
+    // Measure once, before the plot geometry is fixed. Wrapped labels need
+    // their own space above the data, including for a caller-supplied inset.
+    const legend = positionLegend(ctx, spec.series.map(series => series.name), theme, width, spec.padding?.left ?? 44);
+    const top = Math.max(spec.padding?.top ?? 12, legend.height);
+    const layout = layoutChart({ ...spec, width, height, padding: { ...spec.padding, top } });
+    paintWithLegend(ctx, layout, theme, { width, height, dpr }, legend);
   });
 
   return (

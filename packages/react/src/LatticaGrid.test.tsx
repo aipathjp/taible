@@ -363,9 +363,9 @@ describe('LatticaGrid interaction', () => {
     renderGrid(c);
     const grid = screen.getByTestId('lattica-grid');
     fireEvent.mouseDown(grid, { clientX: 60, clientY: 40 });
-    fireEvent.mouseMove(grid, { clientX: 260, clientY: 120 });
+    fireEvent.mouseMove(grid, { buttons: 1, clientX: 260, clientY: 120 });
     const lastCell = c.selection.getState().active;
-    fireEvent.mouseMove(grid, { clientX: 260, clientY: 10 }); // column header
+    fireEvent.mouseMove(grid, { buttons: 1, clientX: 260, clientY: 10 }); // column header
     expect(c.selection.getState().active).toEqual(lastCell);
     fireEvent.mouseUp(grid);
     const range = c.selection.getState().ranges[0]!;
@@ -505,34 +505,27 @@ describe('LatticaGrid interaction', () => {
 });
 
 describe('LatticaGrid clipboard', () => {
-  const installClipboard = (overrides: Partial<{ writeText: unknown; readText: unknown }>) => {
-    Object.defineProperty(navigator, 'clipboard', {
-      value: { writeText: vi.fn(), readText: vi.fn(), ...overrides },
-      configurable: true,
-      writable: true,
-    });
-  };
-
   it('writes the selection to the clipboard on Ctrl+C', () => {
-    const writeText = vi.fn().mockResolvedValue(undefined);
-    installClipboard({ writeText });
+    const clipboardData = new DataTransfer();
     const c = new GridController({ rowCount: 10, colCount: 5 });
     c.setCellText(0, 0, 'copyme');
     renderGrid(c);
     const grid = screen.getByTestId('lattica-grid');
     c.selection.setActive({ row: 0, col: 0 });
-    fireEvent.keyDown(grid, { key: 'c', ctrlKey: true });
-    expect(writeText).toHaveBeenCalledWith('copyme');
+    expect(fireEvent.keyDown(grid, { key: 'c', ctrlKey: true })).toBe(true);
+    expect(fireEvent.copy(grid, { clipboardData })).toBe(false);
+    expect(clipboardData.getData('text/plain')).toBe('copyme');
   });
 
   it('pastes clipboard text on Ctrl+V', async () => {
-    const readText = vi.fn().mockResolvedValue('x\ty\nz\tw');
-    installClipboard({ readText });
+    const clipboardData = new DataTransfer();
+    clipboardData.setData('text/plain', 'x\ty\nz\tw');
     const c = new GridController({ rowCount: 10, colCount: 5 });
     renderGrid(c);
     const grid = screen.getByTestId('lattica-grid');
     c.selection.setActive({ row: 0, col: 0 });
-    fireEvent.keyDown(grid, { key: 'v', ctrlKey: true });
+    expect(fireEvent.keyDown(grid, { key: 'v', ctrlKey: true })).toBe(true);
+    expect(fireEvent.paste(grid, { clipboardData })).toBe(false);
     await waitFor(() => expect(c.getDisplay(1, 1)).toBe('w'));
     expect(c.getDisplay(0, 0)).toBe('x');
   });
@@ -1077,7 +1070,7 @@ describe('LatticaGrid resize handles', () => {
     const grid = screen.getByTestId('lattica-grid');
     // col 0 right border at rowHeaderWidth(48)+colWidth(100)=148, within the header band (y<24)
     fireEvent.mouseDown(grid, { clientX: 148, clientY: 10 });
-    fireEvent.mouseMove(grid, { clientX: 180, clientY: 10 });
+    fireEvent.mouseMove(grid, { buttons: 1, clientX: 180, clientY: 10 });
     fireEvent.mouseUp(grid);
     expect(c.colSizes.getSize(0)).toBe(132);
   });
@@ -1088,7 +1081,7 @@ describe('LatticaGrid resize handles', () => {
     const grid = screen.getByTestId('lattica-grid');
     // row 0 bottom border at colHeaderHeight(24)+rowHeight(24)=48, within the gutter (x<48)
     fireEvent.mouseDown(grid, { clientX: 10, clientY: 48 });
-    fireEvent.mouseMove(grid, { clientX: 10, clientY: 70 });
+    fireEvent.mouseMove(grid, { buttons: 1, clientX: 10, clientY: 70 });
     fireEvent.mouseUp(grid);
     expect(c.rowSizes.getSize(0)).toBe(46);
   });
@@ -1098,7 +1091,7 @@ describe('LatticaGrid resize handles', () => {
     renderGrid(c);
     const grid = screen.getByTestId('lattica-grid');
     fireEvent.mouseDown(grid, { clientX: 148, clientY: 10 });
-    fireEvent.mouseMove(grid, { clientX: 0, clientY: 10 });
+    fireEvent.mouseMove(grid, { buttons: 1, clientX: 0, clientY: 10 });
     fireEvent.mouseUp(grid);
     expect(c.colSizes.getSize(0)).toBe(8);
   });
@@ -1129,7 +1122,7 @@ describe('LatticaGrid fill handle', () => {
     const nub = screen.getByTestId('lattica-fill-handle');
     fireEvent.mouseDown(nub);
     // drag down to row 4 (y within row 4: colHeaderHeight 24 + 4*24=120 .. +24)
-    fireEvent.mouseMove(grid, { clientX: 60, clientY: 130 });
+    fireEvent.mouseMove(grid, { buttons: 1, clientX: 60, clientY: 130 });
     fireEvent.mouseUp(grid);
     expect(c.getDisplay(2, 0)).toBe('3');
     expect(c.getDisplay(4, 0)).toBe('5');
@@ -1142,7 +1135,7 @@ describe('LatticaGrid fill handle', () => {
     const nub = screen.getByTestId('lattica-fill-handle');
     fireEvent.mouseDown(nub);
     const grid = screen.getByTestId('lattica-grid');
-    fireEvent.mouseMove(grid, { clientX: 10, clientY: 130 }); // row header is not a fill target
+    fireEvent.mouseMove(grid, { buttons: 1, clientX: 10, clientY: 130 }); // row header is not a fill target
     fireEvent.mouseUp(grid);
     expect(c.getDisplay(1, 0)).toBe('');
   });
@@ -1267,7 +1260,7 @@ describe('LatticaGrid rich editors (Phase A)', () => {
     renderGrid(c);
     fireEvent.doubleClick(screen.getByTestId('lattica-grid'));
     const input = screen.getByTestId('lattica-editor-autocomplete') as HTMLInputElement;
-    expect(input.getAttribute('list')).toBe('lattica-editor-options');
+    expect(input.getAttribute('list')).toBe(screen.getByTestId('lattica-editor-datalist').id);
     expect(fireEvent.keyDown(input, { key: 'ArrowDown' })).toBe(true);
     expect(c.getActiveCell()).toEqual({ row: 0, col: 0 });
     const datalist = screen.getByTestId('lattica-editor-datalist');
@@ -1613,7 +1606,7 @@ describe('LatticaGrid view-state callbacks', () => {
     const grid = screen.getByTestId('lattica-grid');
 
     fireEvent.mouseDown(grid, { clientX: 148, clientY: 10 });
-    fireEvent.mouseMove(grid, { clientX: 168, clientY: 10 });
+    fireEvent.mouseMove(grid, { buttons: 1, clientX: 168, clientY: 10 });
     fireEvent.mouseUp(grid);
     expect(onColumnResize).toHaveBeenCalledTimes(1);
     expect(onColumnResize).toHaveBeenCalledWith({ col: 0, physicalCol: 0, width: 120 });
@@ -2287,16 +2280,16 @@ describe('LatticaGrid overflow tooltips', () => {
 
   it('shows clipped leaf-header labels below the header band', () => {
     const c = new GridController({ rowCount: 3, colCount: 2 });
-    renderGrid(c, [{ headerName: 'c'.repeat(11) }, { headerName: 'd'.repeat(10) }], {
+    renderGrid(c, [{ headerName: 'c'.repeat(6) }, { headerName: 'd'.repeat(5) }], {
       overflowTooltip: true,
     });
-    hover(60, 10); // header of column 0 — 77px > 74px
+    hover(60, 10); // header of column 0 — 42px > 41px
     const tip = screen.getByTestId('lattica-tooltip');
-    expect(tip.textContent).toBe('c'.repeat(11));
+    expect(tip.textContent).toBe('c'.repeat(6));
     // Anchored to the header box (x = 48, height 24), not to a body cell.
     expect(tip.style.left).toBe('48px');
     expect(tip.style.top).toBe('26px');
-    hover(160, 10); // header of column 1 — 70px fits
+    hover(160, 10); // header of column 1 — 35px fits
     expect(screen.queryByTestId('lattica-tooltip')).toBeNull();
   });
 
@@ -2564,7 +2557,7 @@ describe('LatticaGrid context menu presets (P1-5)', () => {
     expect(screen.queryByTestId('lattica-menu')).toBeNull();
   });
 
-  it("contextMenu='clipboard-only' shows Copy and Cut only, and Cut cuts", () => {
+  it("contextMenu='clipboard-only' shows Copy and Cut only, and Cut cuts", async () => {
     const { writeText } = withClipboard();
     const c = new GridController({ rowCount: 5, colCount: 5 });
     c.setCellText(0, 0, 'x');
@@ -2581,7 +2574,8 @@ describe('LatticaGrid context menu presets (P1-5)', () => {
 
     fireEvent.mouseDown(screen.getByText('Cut'));
     expect(writeText).toHaveBeenCalled();
-    expect(c.getDisplay(0, 0)).toBe('');
+    expect(c.getDisplay(0, 0)).toBe('x');
+    await waitFor(() => expect(c.getDisplay(0, 0)).toBe(''));
   });
 
   it("omits Cut in 'clipboard-only' when the active cell is read-only", () => {
@@ -2728,6 +2722,41 @@ describe('link cells (onCellAction)', () => {
     renderGrid(c, undefined, { onCellAction, ...props });
     return { c, onCellAction, grid: screen.getByTestId('lattica-grid') };
   };
+
+  it('waits for release over the original link and cancels on a drag or data change', () => {
+    const { c, grid, onCellAction } = linkGrid({ linkActivation: 'click' });
+    const point = { clientX: 60, clientY: 30 };
+    fireEvent.mouseDown(grid, point);
+    expect(onCellAction).not.toHaveBeenCalled();
+    fireEvent.mouseUp(grid, point);
+    expect(onCellAction).toHaveBeenCalledTimes(1);
+    fireEvent.mouseDown(grid, point);
+    fireEvent.mouseMove(grid, { ...point, buttons: 1, clientX: 160 });
+    fireEvent.mouseUp(grid, point);
+    expect(c.copySelection()).toEqual([['CODE-1', 'plain']]);
+    for (const end of [{ clientX: 70 }, { clientY: 54 }, { clientY: 10 }]) {
+      fireEvent.mouseDown(grid, point);
+      fireEvent.mouseUp(grid, { ...point, ...end });
+    }
+    fireEvent.mouseDown(grid, point);
+    fireEvent.mouseUp(document.body, point);
+    fireEvent.mouseDown(grid, point);
+    act(() => c.setCellText(0, 0, 'changed'));
+    fireEvent.mouseUp(grid, point);
+    fireEvent.mouseDown(grid, { ...point, shiftKey: true });
+    fireEvent.mouseUp(grid, point);
+    fireEvent.mouseDown(grid, { ...point, clientX: 160 });
+    fireEvent.mouseUp(grid, point);
+    expect(onCellAction).toHaveBeenCalledTimes(1);
+  });
+
+  it('allows a small pointer jitter without enabling selection in a view-only grid', () => {
+    const { grid, onCellAction } = linkGrid({ selectionDisabled: true, linkActivation: 'click' });
+    fireEvent.mouseDown(grid, { clientX: 60, clientY: 30 });
+    fireEvent.mouseMove(grid, { buttons: 1, clientX: 61, clientY: 31 });
+    fireEvent.mouseUp(grid, { clientX: 61, clientY: 31 });
+    expect(onCellAction).toHaveBeenCalledTimes(1);
+  });
 
   it('fires on click with the raw value and display text, without editing', () => {
     const { onCellAction, grid } = linkGrid();
@@ -3192,7 +3221,7 @@ describe('LatticaGrid autoHeight', () => {
       c.selection.extendTo({ row: 21, col: 0 });
     });
     fireEvent.mouseDown(screen.getByTestId('lattica-fill-handle'));
-    fireEvent.mouseMove(grid, { clientX: 60, clientY: 24 + 24 * 24 + 10 }); // row 24
+    fireEvent.mouseMove(grid, { buttons: 1, clientX: 60, clientY: 24 + 24 * 24 + 10 }); // row 24
     fireEvent.mouseUp(grid);
     expect(c.getDisplay(24, 0)).toBe('5');
   });
@@ -3222,5 +3251,143 @@ describe('LatticaGrid autoHeight', () => {
     );
     await waitFor(() => expect(onScrollChange.mock.calls.at(-1)?.[0]).toEqual({ left: 0, top: 0 }));
     expect(screen.getByTestId('lattica-grid').style.height).toBe(`${24 + 40 * 24}px`);
+  });
+});
+
+describe('clipboard display and isolation', () => {
+  it('copies displayed text as quoted TSV and pastes through the IME surface', () => {
+    const c = new GridController({ rowCount: 2, colCount: 3 });
+    c.setData([[0.125, '=A1*8', 'key'], ['', '', '']]);
+    c.setColumnFormat(0, '0.0%');
+    renderGrid(c, undefined, {
+      imeSafeInput: true,
+      displayValue: (r, col) => r === 0 && col === 2 ? 'first\t"second"\nlast' : null,
+    });
+    act(() => c.selection.selectRow(0));
+    const surface = screen.getByTestId('lattica-ime-surface');
+    const clipboardData = new DataTransfer();
+    expect(fireEvent.keyDown(surface, { key: 'c', metaKey: true })).toBe(true);
+    fireEvent.copy(surface, { clipboardData });
+    expect(clipboardData.getData('text/plain')).toBe('12.5%\t1\t"first\t""second""\nlast"');
+    act(() => c.selection.setActive({ row: 1, col: 0 }));
+    expect(fireEvent.keyDown(surface, { key: 'v', metaKey: true })).toBe(true);
+    fireEvent.paste(screen.getByTestId('lattica-ime-surface'), { clipboardData });
+    expect(c.getValue(1, 0)).toBe(0.125);
+    expect(c.getEditText(1, 1)).toBe('1');
+    expect(c.getValue(1, 2)).toBe('first\t"second"\nlast');
+  });
+
+  it('escapes formula-like labels only at the external boundary and preserves signed amounts', () => {
+    const labels = ['=1+1', '+A1', '-A1', ' @test', '＝1+1', '-10', '-¥1,250', '+20%', 'plain'];
+    const c = new GridController({ rowCount: 1, colCount: labels.length });
+    c.setData([labels.map((_, i) => 'key-' + i)]);
+    renderGrid(c, undefined, { displayValue: (_, col) => labels[col]! });
+    act(() => c.selection.selectAll());
+    const grid = screen.getByTestId('lattica-grid');
+    const clipboardData = new DataTransfer();
+    fireEvent.copy(grid, { clipboardData });
+    expect(c.copySelection()).toEqual([labels]);
+    expect(clipboardData.getData('text/plain')).toBe("'=1+1\t'+A1\t'-A1\t' @test\t'＝1+1\t-10\t-¥1,250\t+20%\tplain");
+    fireEvent.paste(grid, { clipboardData });
+    expect(c.undo.canUndo()).toBe(false);
+  });
+
+  it('opts into original formulas on both sides without overriding the controller default', () => {
+    const c = new GridController({ rowCount: 2, colCount: 1 });
+    c.setData([['=1+1'], ['']]);
+    renderGrid(c, undefined, { clipboardMode: 'edit', displayValue: () => 'formatted' });
+    const grid = screen.getByTestId('lattica-grid');
+    const clipboardData = new DataTransfer();
+    fireEvent.copy(grid, { clipboardData });
+    expect(clipboardData.getData('text/plain')).toBe('=1+1');
+    act(() => c.selection.setActive({ row: 1, col: 0 }));
+    fireEvent.paste(grid, { clipboardData });
+    expect(c.getEditText(1, 0)).toBe('=1+1');
+    expect(c.copySelection()).toEqual([['formatted']]);
+  });
+
+  it('leaves disabled grids, unrelated inputs and an active editor to the browser', () => {
+    const c = new GridController({ rowCount: 1, colCount: 1 });
+    const clipboardData = new DataTransfer();
+    clipboardData.setData('text/plain', 'other');
+    const { rerender } = renderGrid(c, undefined, { selectionDisabled: true });
+    const grid = screen.getByTestId('lattica-grid');
+    expect(fireEvent.paste(grid, { clipboardData })).toBe(true);
+    expect(fireEvent.contextMenu(grid, { clientX: 60, clientY: 40 })).toBe(true);
+    rerender(<LatticaGrid controller={c} cellOverlay={{ row: 0, col: 0 }}
+      renderCellOverlay={() => <input aria-label="other field" />} />);
+    expect(fireEvent.paste(screen.getByLabelText('other field'), { clipboardData })).toBe(true);
+    act(() => c.beginEdit(0, 0, 'draft'));
+    expect(fireEvent.copy(screen.getByTestId('lattica-editor'), { clipboardData })).toBe(true);
+    expect(clipboardData.getData('text/plain')).toBe('other');
+    expect(c.getValue(0, 0)).toBeNull();
+  });
+});
+
+describe('asynchronous clipboard ownership', () => {
+  const install = (clipboard: Partial<Clipboard>) => {
+    Object.defineProperty(navigator, 'clipboard', { value: clipboard, configurable: true, writable: true });
+  };
+
+  it('keeps the original value when a cut fails and exposes only the operation to the caller', async () => {
+    const c = new GridController({ rowCount: 1, colCount: 1 });
+    c.setData([['source']]);
+    const onClipboardError = vi.fn();
+    install({ writeText: vi.fn().mockRejectedValue(new Error('denied')) });
+    renderGrid(c, undefined, { onClipboardError });
+    fireEvent.cut(screen.getByTestId('lattica-grid'));
+    await waitFor(() => expect(onClipboardError).toHaveBeenCalledExactlyOnceWith('cut'));
+    expect(c.getValue(0, 0)).toBe('source');
+    expect(c.undo.canUndo()).toBe(false);
+  });
+
+  it.each(['move', 'sort', 'blur', 'unmount', 'change', 'engine'] as const)(
+    'does not clear a stale selection after a successful write and %s', async (action) => {
+      const c = new GridController({ rowCount: 2, colCount: 1 });
+      c.setData([['source'], ['next']]);
+      const writeText = vi.fn().mockResolvedValue(undefined);
+      install({ writeText });
+      const { unmount } = renderGrid(c);
+      const grid = screen.getByTestId('lattica-grid');
+      fireEvent.cut(grid);
+      expect(writeText).toHaveBeenCalledExactlyOnceWith('source');
+      expect(c.getValue(0, 0)).toBe('source');
+      act(() => {
+        if (action === 'move') c.selection.setActive({ row: 1, col: 0 });
+        if (action === 'sort') c.toggleSort(0);
+        if (action === 'blur') fireEvent.blur(grid);
+        if (action === 'unmount') unmount();
+        if (action === 'change') c.setData([['updated'], ['next']]);
+        if (action === 'engine') c.engine.setContent({ row: 0, col: 0 }, 'updated');
+      });
+      await act(async () => { await Promise.resolve(); });
+      const updated = action === 'engine' || action === 'change';
+      expect(c.engine.getContent({ row: 0, col: 0 })).toBe(updated ? 'updated' : 'source');
+      expect(c.engine.getContent({ row: 1, col: 0 })).toBe('next');
+      expect(c.undo.canUndo()).toBe(false);
+    },
+  );
+
+  it('discards a late menu paste after another grid or edit takes ownership', async () => {
+    const c = new GridController({ rowCount: 2, colCount: 1 });
+    install({ readText: vi.fn().mockResolvedValue('unrelated') });
+    renderGrid(c);
+    fireEvent.contextMenu(screen.getByTestId('lattica-grid'), { clientX: 60, clientY: 40 });
+    fireEvent.mouseDown(screen.getByText('Paste'));
+    act(() => c.beginEdit(0, 0, 'draft'));
+    await act(async () => { await Promise.resolve(); });
+    expect(c.getEdit()?.draft).toBe('draft');
+    expect(c.getValue(0, 0)).toBeNull();
+  });
+
+  it('does not report errors for an obsolete operation', async () => {
+    const onClipboardError = vi.fn();
+    const c = new GridController({ rowCount: 1, colCount: 1 });
+    install({ writeText: vi.fn().mockRejectedValue(new Error('denied')) });
+    const { unmount } = renderGrid(c, undefined, { onClipboardError });
+    fireEvent.cut(screen.getByTestId('lattica-grid'));
+    unmount();
+    await act(async () => { await Promise.resolve(); });
+    expect(onClipboardError).not.toHaveBeenCalled();
   });
 });

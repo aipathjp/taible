@@ -15,6 +15,7 @@
  */
 
 import { wrapText, type MeasureText } from './measure.js';
+import type { CellTextLayout } from './cell-layout.js';
 import type { CellAlign } from './cell-types.js';
 
 /**
@@ -40,6 +41,10 @@ export interface CellTextFit {
   height: number;
   /** `theme.cellPaddingX` — the painter's horizontal inset. */
   paddingX: number;
+  /** Resolved cell insets, if the new placement model is active. */
+  textLayout?: CellTextLayout;
+  /** Painted single-line height when checking vertical clipping. */
+  lineHeight?: number;
   /** Column alignment; only `'center'` changes the available width. */
   align?: CellAlign;
   /** CSS font string the cell is painted with. */
@@ -52,7 +57,8 @@ export interface CellTextFit {
 /**
  * True when the cell's text does not fully fit the cell it is painted in.
  *
- * Single-line cells: the painter starts the text one `paddingX` inside the
+ * An explicit text layout always clips against all four inset edges.
+ * Legacy single-line cells: the painter starts the text one `paddingX` inside the
  * cell (left- and right-aligned alike) and clips at the cell edge, so the
  * visible width is `width - paddingX`. Centered text is clipped symmetrically
  * and gets the full `width`.
@@ -66,15 +72,19 @@ export function isCellTextClipped(fit: CellTextFit): boolean {
   if (fit.text === '') {
     return false;
   }
+  const box = fit.textLayout;
+  const innerWidth = box ? fit.width - box.left - box.right : undefined;
+  const innerHeight = box ? fit.height - box.top - box.bottom : fit.height;
+  if (box && (innerWidth! <= 0 || innerHeight < (fit.lineHeight ?? 1))) return true;
   if (fit.wrap !== undefined) {
-    const maxWidth = Math.max(1, fit.width - fit.paddingX * 2);
+    const maxWidth = Math.max(1, innerWidth ?? fit.width - fit.paddingX * 2);
     const lines = wrapText(fit.text, maxWidth, fit.font, fit.measure);
-    if (lines.length * fit.wrap.lineHeight > fit.height) {
+    if (lines.length * fit.wrap.lineHeight > innerHeight) {
       return true;
     }
     return lines.some((line) => fit.measure(line, fit.font) > maxWidth);
   }
-  const available = fit.align === 'center' ? fit.width : fit.width - fit.paddingX;
+  const available = innerWidth ?? (fit.align === 'center' ? fit.width : fit.width - fit.paddingX);
   return fit.measure(fit.text, fit.font) > available;
 }
 
@@ -87,30 +97,25 @@ export interface HeaderChrome {
   filterIcon: boolean;
   /** A sort (`⇅` / `▲` / `▼`) button is rendered at the header's right edge. */
   sortIcon: boolean;
+  /** Font size in CSS pixels for the header buttons. */
+  fontSize?: number;
   font: string;
   measure: MeasureText;
 }
 
-/** Right padding of the filter button (`paddingRight: 2` in the header cell). */
-const FILTER_ICON_PADDING = 2;
-/** Right padding of the sort button (`paddingRight: 4` in the header cell). */
-const SORT_ICON_PADDING = 4;
+/** Keep the shared edge free of buttons so it can always start a resize. */
+export const HEADER_RESIZE_GAP = 4;
 
-/**
- * Horizontal space the header cell's non-label chrome occupies: the collapse
- * caret drawn before the label plus the sort / filter buttons pinned to the
- * right edge. Subtracted from the header width before the label is measured.
- */
+export function headerActionWidth(fontSize = 13): number {
+  return Math.max(24, Math.ceil(fontSize * 1.5));
+}
+
+/** Space for the collapse caret, controls and a dedicated resize strip. */
 export function headerChromeWidth(chrome: HeaderChrome): number {
-  let used = 0;
+  const actions = Number(chrome.filterIcon) + Number(chrome.sortIcon);
+  let used = actions ? actions * headerActionWidth(chrome.fontSize) + HEADER_RESIZE_GAP : 0;
   if (chrome.collapsible) {
     used += chrome.measure(chrome.collapsed ? '▸ ' : '▾ ', chrome.font);
-  }
-  if (chrome.filterIcon) {
-    used += chrome.measure('▽', chrome.font) + FILTER_ICON_PADDING;
-  }
-  if (chrome.sortIcon) {
-    used += chrome.measure('⇅', chrome.font) + SORT_ICON_PADDING;
   }
   return used;
 }

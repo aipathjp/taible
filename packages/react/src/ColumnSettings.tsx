@@ -1,5 +1,6 @@
 import { useEffect, useReducer, type CSSProperties, type ReactElement } from 'react';
 import { columnIndexToLabel, type ColumnNode } from '@ai-path/tb-core';
+import { uiText, type Locale } from './i18n.js';
 import type { GridController } from './controller.js';
 import { resolveTheme, type GridTheme } from './theme.js';
 
@@ -11,6 +12,8 @@ export interface LatticaColumnSettingsProps {
   theme?: Partial<GridTheme>;
   showVisibility?: boolean;
   showWidths?: boolean;
+  /** Defaults to English. An explicit title overrides the locale. */
+  locale?: Locale;
   title?: string;
   className?: string;
   style?: CSSProperties;
@@ -46,12 +49,16 @@ export function LatticaColumnSettings({
   theme: themeProp,
   showVisibility = true,
   showWidths = false,
-  title = 'Columns',
+  locale,
+  title = uiText(locale, 'columns.title'),
   className,
   style,
 }: LatticaColumnSettingsProps): ReactElement {
   const [, force] = useReducer((n: number) => n + 1, 0);
+  const renderedWidths = controller.geometry().colSizes;
   useEffect(() => {
+    // A sibling grid can finish its first fit before this effect subscribes.
+    if (renderedWidths !== controller.geometry().colSizes) force();
     const offChange = controller.on('change', () => force());
     const offViewState = controller.on('viewstate', () => force());
     return () => {
@@ -73,9 +80,9 @@ export function LatticaColumnSettings({
     font: 'inherit',
   };
 
-  const commitWidth = (physicalCol: number, raw: string) => {
+  const commitWidth = (physicalCol: number, current: number, raw: string) => {
     const width = parseWidth(raw);
-    if (width !== null) {
+    if (width !== null && width !== current) {
       controller.setColumnWidth(physicalCol, width);
     }
   };
@@ -83,9 +90,10 @@ export function LatticaColumnSettings({
   return (
     <div
       data-testid="lattica-colsettings"
+      lang={locale?.id}
       className={className}
       style={{
-        width: 240,
+        width: 240, maxWidth: '100%', boxSizing: 'border-box', overflowWrap: 'anywhere',
         border: `1px solid ${theme.headerGridLineColor}`,
         background: theme.background,
         color: theme.textColor,
@@ -107,14 +115,16 @@ export function LatticaColumnSettings({
       </div>
       <div style={{ maxHeight: 320, overflow: 'auto' }}>
         {order.map((physicalCol) => {
-          const visible = !controller.isColumnHidden(physicalCol);
-          const width = controller.colSizes.getSize(physicalCol);
+          const visualCol = controller.view.cols.getVisualIndex(physicalCol);
+          const visible = visualCol >= 0;
+          const column = columnLabel(labels, physicalCol);
+          const width = visible ? renderedWidths.getSize(visualCol) : controller.colSizes.getSize(physicalCol);
           return (
             <div
               key={physicalCol}
               style={{
                 display: 'grid',
-                gridTemplateColumns: `${showVisibility ? '24px ' : ''}1fr${showWidths ? ' 72px' : ''}`,
+                gridTemplateColumns: `${showVisibility ? '24px ' : ''}minmax(0, 1fr)${showWidths ? ' 72px' : ''}`,
                 gap: 6,
                 alignItems: 'center',
                 padding: '5px 8px',
@@ -124,21 +134,23 @@ export function LatticaColumnSettings({
               {showVisibility && (
                 <input
                   type="checkbox"
-                  aria-label={`Show ${columnLabel(labels, physicalCol)}`}
+                  aria-label={`Show ${column}`}
+                  title={uiText(locale, 'columns.show', { column })}
                   data-testid={`lattica-colsettings-vis-${physicalCol}`}
                   checked={visible}
                   onChange={(e) => controller.setColumnVisible(physicalCol, e.target.checked)}
                 />
               )}
-              <span>{columnLabel(labels, physicalCol)}</span>
+              <span>{column}</span>
               {showWidths && (
                 <input
                   type="number"
+                  aria-label={uiText(locale, 'columns.width', { column })}
                   min={MIN_COLUMN_WIDTH}
                   data-testid={`lattica-colsettings-width-${physicalCol}`}
                   value={width}
-                  onChange={(e) => commitWidth(physicalCol, e.target.value)}
-                  onBlur={(e) => commitWidth(physicalCol, e.target.value)}
+                  onChange={(e) => commitWidth(physicalCol, width, e.target.value)}
+                  onBlur={(e) => commitWidth(physicalCol, width, e.target.value)}
                   style={{
                     width: 64,
                     boxSizing: 'border-box',
@@ -154,7 +166,7 @@ export function LatticaColumnSettings({
         })}
       </div>
       {(showVisibility || showWidths) && (
-        <div style={{ display: 'flex', gap: 6, padding: 8, background: theme.headerBackground }}>
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, padding: 8, background: theme.headerBackground }}>
           {showVisibility && (
             <button
               type="button"
@@ -162,7 +174,7 @@ export function LatticaColumnSettings({
               style={buttonStyle}
               onClick={() => controller.showAllColumns()}
             >
-              Show all
+              {uiText(locale, 'columns.showAll')}
             </button>
           )}
           {showWidths && (
@@ -172,7 +184,7 @@ export function LatticaColumnSettings({
               style={buttonStyle}
               onClick={() => controller.resetColumnWidths()}
             >
-              Reset widths
+              {uiText(locale, 'columns.reset')}
             </button>
           )}
         </div>

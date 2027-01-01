@@ -89,11 +89,11 @@ describe('headerChromeWidth', () => {
   });
 
   it('adds the filter and sort buttons with their right padding', () => {
-    expect(headerChromeWidth({ ...off, filterIcon: true, font, measure })).toBe(7 + 2);
-    expect(headerChromeWidth({ ...off, sortIcon: true, font, measure })).toBe(7 + 4);
+    expect(headerChromeWidth({ ...off, filterIcon: true, font, measure })).toBe(24 + 4);
+    expect(headerChromeWidth({ ...off, sortIcon: true, font, measure })).toBe(24 + 4);
     expect(
       headerChromeWidth({ ...off, collapsible: true, filterIcon: true, sortIcon: true, font, measure }),
-    ).toBe(14 + 9 + 11);
+    ).toBe(14 + 24 + 24 + 4);
   });
 });
 
