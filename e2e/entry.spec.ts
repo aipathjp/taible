@@ -1,21 +1,52 @@
 import { expect, test } from '@playwright/test';
 
 test('the quote transfers labels, limits formula references and blocks restricted columns', async ({ page }) => {
-  await page.goto('/entry', { waitUntil: 'networkidle' });
+  const mode = page.getByLabel('コピー形式');
+  const check = page.getByRole('button', { name: '転記内容を確認' });
+  const entry = page.locator('main.entry');
+  // Pause client scripts while inspecting the actual server-rendered controls.
+  let resume!: () => void;
+  const scripts = new Promise<void>(resolve => { resume = resolve; });
+  await page.route('**/_next/**', async route => {
+    if (route.request().resourceType() === 'script') await scripts;
+    await route.continue();
+  });
+  try {
+    await page.goto('/entry', { waitUntil: 'commit' });
+    await expect(entry).toHaveAttribute('aria-busy', 'true');
+    await expect(mode).toBeDisabled();
+    await expect(mode).toHaveValue('display');
+    await expect(check).toBeDisabled();
+  } finally {
+    resume();
+  }
+  await expect(entry).toHaveAttribute('aria-busy', 'false');
+  await expect(mode).toBeEnabled();
+  await expect(check).toBeEnabled();
   const grid = page.getByRole('grid');
   const output = page.getByRole('textbox', { name: '転記内容', exact: true });
-  const check = page.getByRole('button', { name: '転記内容を確認' });
-  await page.getByLabel('コピー形式').selectOption('edit');
+  await mode.selectOption('edit');
+  await expect(mode).toHaveValue('edit');
   await check.click();
   await expect(output).toHaveValue('上質紙');
+  await expect(mode).toHaveValue('edit');
   for (let i = 0; i < 3; i++) await grid.press('ArrowRight');
+  await check.click();
+  await expect(output).toHaveValue('=B1*C1');
+  await mode.selectOption('display');
+  await expect(mode).toHaveValue('display');
+  await expect(output).toHaveCount(0);
+  await check.click();
+  await expect(output).toHaveValue('2,500');
+  await mode.selectOption('edit');
+  await expect(output).toHaveCount(0);
   await check.click();
   await expect(output).toHaveValue('=B1*C1');
   await grid.press('F2');
   await page.getByTestId('lattica-editor').fill('=H1');
   await page.keyboard.press('Enter');
   await grid.press('ArrowUp');
-  await page.getByLabel('コピー形式').selectOption('display');
+  await mode.selectOption('display');
   await check.click();
   await expect(output).toHaveValue('#REF!');
   await page.getByRole('button', { name: '元に戻す' }).click();

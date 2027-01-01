@@ -13,7 +13,13 @@ const design = { template: 'ledger', mode: 'system', density: 'comfortable' } as
 export default function Entry() {
   const [grid] = useState(makeQuote);
   const [, refresh] = useReducer(value => value + 1, 0);
-  useEffect(() => grid.on('change', refresh), [grid]);
+  // A native select can accept a change before React handles it.
+  const [ready, setReady] = useState(false);
+  useEffect(() => {
+    const unsubscribe = grid.on('change', refresh);
+    setReady(true);
+    return unsubscribe;
+  }, [grid]);
   const [mode, setMode] = useState<ClipboardMode>('display');
   const [text, setText] = useState('');
   const [message, setMessage] = useState('');
@@ -47,8 +53,8 @@ export default function Entry() {
   }
 
   return (
-    <main className="entry" lang="ja" style={{ background: theme.background, color: theme.textColor }}>
-      <article>
+    <main className="entry" lang="ja" aria-busy={!ready} style={{ background: theme.background, color: theme.textColor }}>
+      <article inert={!ready}>
         <h1>見積明細の入力</h1>
         <p>架空の明細です。変更はこの画面だけに反映されます。</p>
         <div className="entry-tools">
@@ -79,12 +85,12 @@ export default function Entry() {
           <h2>選択範囲の転記</h2>
           <div className="entry-tools">
             <label>コピー形式
-              <select value={mode} onChange={e => { setMode(e.target.value as ClipboardMode); setText(''); }}>
+              <select disabled={!ready} value={mode} onChange={e => { setMode(e.target.value as ClipboardMode); setText(''); }}>
                 <option value="display">表示値</option>
                 <option value="edit">許可された元の値・数式</option>
               </select>
             </label>
-            <button type="button" onClick={checkOutput}>転記内容を確認</button>
+            <button type="button" disabled={!ready} onClick={checkOutput}>転記内容を確認</button>
           </div>
           <p>品目は表示名、単価は数値まで出力できます。処理番号は閲覧のみ、確認欄は伏せ字、制限欄は表示もコピーもできません。</p>
           <p role="status">{message}</p>
