@@ -230,3 +230,22 @@ function packBits(bits: readonly number[]): Uint8Array {
   }
   return out;
 }
+
+describe('inflate byte ceilings', () => {
+  it('rejects large input before decoding and checks valid limit values', () => {
+    const input = new Uint8Array(deflateRawSync('bounded'));
+    expect(() => inflateRaw(input, { maxInputBytes: input.length - 1 })).toThrow(/maxInputBytes/);
+    for (const maxOutputBytes of [-1, 0.5, Infinity, NaN, Number.MAX_SAFE_INTEGER + 1]) {
+      expect(() => inflateRaw(input, { maxOutputBytes })).toThrow(/nonnegative safe integer/);
+    }
+    expect(inflateRaw(new Uint8Array(deflateRawSync('')), { maxOutputBytes: 0 })).toEqual(new Uint8Array());
+  });
+
+  it('stops before a stored run, a single literal or an overlapping back-reference exceeds the limit', () => {
+    for (const [text, level] of [['transfer', 0], ['A', 1], ['abc'.repeat(400), 9]] as const) {
+      const input = new Uint8Array(deflateRawSync(text, { level }));
+      expect(() => inflateRaw(input, { maxOutputBytes: text.length - 1 })).toThrow(/maxOutputBytes/);
+      expect(inflateRaw(input, { maxInputBytes: input.length, maxOutputBytes: text.length })).toEqual(enc(text));
+    }
+  });
+});

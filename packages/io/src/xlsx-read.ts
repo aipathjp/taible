@@ -1,340 +1,292 @@
 /**
- * Dependency-free XLSX (OOXML SpreadsheetML) reader.
- *
- * Parses a `.xlsx` byte array back into sheets and dense cell matrices, the
- * inverse of {@link ./xlsx writeXlsx}. The ZIP container is decoded by reading
- * the end-of-central-directory record and central headers to locate entries by
- * name, then each entry's local header; STORED entries are sliced directly and
- * DEFLATE entries are decompressed via {@link ./inflate inflateRaw}. No
- * third-party (or `node:zlib`) code is involved, keeping the package free of any
- * platform/runtime dependency.
- *
- * The OOXML side is parsed with a small string-scanning XML reader (no DOM, no
- * deps): workbook relationships order the worksheets, an optional shared-strings
- * table resolves `t="s"` cells, and each worksheet's `<c>`/`<v>`/`<is>` elements
- * are read into a matrix sized to the maximum referenced cell, with gaps filled
- * by `null`.
+ * SpreadsheetML reader. Only worksheet values are decoded. Formula bodies,
+ * external links and macros are never evaluated. Size each rectangular table
+ * from actual cell coordinates before allocating any dense rows.
  */
-
 import { columnLabelToIndex } from '@ai-path/tb-core';
-import { inflateRaw } from './inflate.js';
+import { checkLimit, defaultXlsxReadLimits, resolveLimits, type XlsxReadLimits } from './import-limits.js';
+import { openXlsxArchive } from './xlsx-archive.js';
+import type { XlsxCell } from './xlsx.js';
 
-/** A single decoded worksheet: its name and a dense row-major value matrix. */
 export interface ReadSheet {
   name: string;
-  rows: (string | number | boolean | null)[][];
+  rows: XlsxCell[][];
 }
 
-/** A decoded workbook: sheets in workbook (tab) order. */
 export interface ReadWorkbook {
   sheets: ReadSheet[];
 }
 
-const decoder = new TextDecoder();
-
-/* ----------------------------------------------------------------------------
- * ZIP container decoding
- * ------------------------------------------------------------------------- */
-
-const EOCD_SIGNATURE = 0x06054b50;
-const CENTRAL_SIGNATURE = 0x02014b50;
-const LOCAL_SIGNATURE = 0x04034b50;
-
-interface CentralEntry {
-  name: string;
-  method: number;
-  compressedSize: number;
-  localOffset: number;
+type Limits = Required<XlsxReadLimits>;
+interface Element {
+  tag: string;
+  body: string;
 }
 
-/** Find the end-of-central-directory record, scanning backwards for its signature. */
-function findEocd(view: DataView, bytes: Uint8Array): number {
-  // EOCD is at least 22 bytes; comment length is usually 0, so scan from the end.
-  const minPos = Math.max(0, bytes.length - 22 - 0xffff);
-  for (let pos = bytes.length - 22; pos >= minPos; pos--) {
-    if (view.getUint32(pos, true) === EOCD_SIGNATURE) {
-      return pos;
+/**
+ * Scan non-nesting spreadsheet elements in one forward pass. Avoid searching
+ * the same suffix for a closing tag at every malformed opening tag.
+ */
+function* elements(xml: string, name: string): Generator<Element> {
+  const tokens = new RegExp('<(/?)(?:[\\w.-]+:)?' + name + '(?=[\\s/>])[^<>]*>', 'g');
+  let tag = '';
+  let start = 0;
+  for (const match of xml.matchAll(tokens)) {
+    const token = match[0];
+    if (match[1]) {
+      if (!tag) throw new Error('xlsx: unmatched closing tag');
+      yield { tag, body: xml.slice(start, match.index) };
+      tag = '';
+    } else if (tag) {
+      throw new Error('xlsx: nested spreadsheet element');
+    } else if (token.endsWith('/>')) {
+      yield { tag: token, body: '' };
+    } else {
+      tag = token;
+      start = match.index + token.length;
     }
   }
-  throw new Error('xlsx: not a zip file (no end-of-central-directory record)');
+  if (tag) throw new Error('xlsx: incomplete spreadsheet element');
 }
 
-/** Parse the central directory into a map of entry name -> header info. */
-function readCentralDirectory(bytes: Uint8Array): Map<string, CentralEntry> {
-  if (bytes.length < 22) {
-    throw new Error('xlsx: not a zip file (too small)');
-  }
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const eocd = findEocd(view, bytes);
-  const total = view.getUint16(eocd + 10, true);
-  let pos = view.getUint32(eocd + 16, true);
-
-  const entries = new Map<string, CentralEntry>();
-  for (let i = 0; i < total; i++) {
-    if (view.getUint32(pos, true) !== CENTRAL_SIGNATURE) {
-      throw new Error('xlsx: corrupt central directory header');
-    }
-    const method = view.getUint16(pos + 10, true);
-    const compressedSize = view.getUint32(pos + 20, true);
-    const nameLen = view.getUint16(pos + 28, true);
-    const extraLen = view.getUint16(pos + 30, true);
-    const commentLen = view.getUint16(pos + 32, true);
-    const localOffset = view.getUint32(pos + 42, true);
-    const name = decoder.decode(bytes.subarray(pos + 46, pos + 46 + nameLen));
-    entries.set(name, { name, method, compressedSize, localOffset });
-    pos += 46 + nameLen + extraLen + commentLen;
-  }
-  return entries;
-}
-
-/** Extract and (if needed) inflate a single entry's bytes from its local header. */
-function readEntry(bytes: Uint8Array, entry: CentralEntry): Uint8Array {
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const off = entry.localOffset;
-  if (view.getUint32(off, true) !== LOCAL_SIGNATURE) {
-    throw new Error('xlsx: corrupt local file header');
-  }
-  const nameLen = view.getUint16(off + 26, true);
-  const extraLen = view.getUint16(off + 28, true);
-  const dataStart = off + 30 + nameLen + extraLen;
-  const compressed = bytes.subarray(dataStart, dataStart + entry.compressedSize);
-  if (entry.method === 0) {
-    return compressed;
-  }
-  if (entry.method === 8) {
-    return inflateRaw(compressed);
-  }
-  throw new Error(`xlsx: unsupported compression method ${entry.method}`);
-}
-
-/* ----------------------------------------------------------------------------
- * Tiny XML string-scanning helpers
- * ------------------------------------------------------------------------- */
-
-/** Decode the standard XML entities (and numeric char refs) in text content. */
+/** Only built-in XML entities and numeric references are decoded. */
 function xmlUnescape(value: string): string {
-  return value.replace(/&(#x?[0-9a-fA-F]+|amp|lt|gt|quot|apos);/g, (_, body: string) => {
+  // A literal XML line break and a character reference to CR have distinct meanings.
+  return value.replace(/\r\n?/g, '\n').replace(/&(#(?:[xX][\da-fA-F]+|\d+)|amp|lt|gt|quot|apos);/g, (_, body: string) => {
     switch (body) {
-      case 'amp':
-        return '&';
-      case 'lt':
-        return '<';
-      case 'gt':
-        return '>';
-      case 'quot':
-        return '"';
-      case 'apos':
-        return "'";
+      case 'amp': return '&';
+      case 'lt': return '<';
+      case 'gt': return '>';
+      case 'quot': return '"';
+      case 'apos': return "'";
       default: {
-        // Numeric character reference: &#NN; or &#xHH;
-        const code =
-          body[1] === 'x' || body[1] === 'X'
-            ? parseInt(body.slice(2), 16)
-            : parseInt(body.slice(1), 10);
+        const code = body[1]!.toLowerCase() === 'x' ? parseInt(body.slice(2), 16) : Number(body.slice(1));
+        if (code > 0x10ffff) throw new Error('xlsx: invalid character reference');
         return String.fromCodePoint(code);
       }
     }
   });
 }
 
-/** Read an attribute value from a start-tag fragment, or undefined if absent. */
 function getAttr(tag: string, name: string): string | undefined {
-  const match = new RegExp(`\\b${name}="([^"]*)"`).exec(tag);
-  return match ? xmlUnescape(match[1]!) : undefined;
+  const match = new RegExp('\\s' + name + '\\s*=\\s*(?:"([^"]*)"|\'([^\']*)\')').exec(tag);
+  return match ? xmlUnescape(match[1] ?? match[2]!) : undefined;
 }
 
-/* ----------------------------------------------------------------------------
- * OOXML parsing
- * ------------------------------------------------------------------------- */
+/** Inline and shared rich text use the same runs and the same per-cell ceiling. */
+function readText(xml: string, limits: Limits, sharedChars?: number): string {
+  let text = '';
+  for (const { body } of elements(xml, 't')) {
+    const run = xmlUnescape(body);
+    const length = text.length + run.length;
+    checkLimit('maxCellChars', length, limits.maxCellChars);
+    if (sharedChars !== undefined) checkLimit('maxSharedStringChars', sharedChars + length, limits.maxSharedStringChars);
+    text += run;
+  }
+  return text;
+}
 
-/** Parse `xl/sharedStrings.xml` into an ordered array of plain strings. */
-function parseSharedStrings(xml: string): string[] {
+function parseSharedStrings(xml: string, limits: Limits): string[] {
   const strings: string[] = [];
-  // Each <si>...</si> is one shared string; concatenate all its <t> runs.
-  const siRegex = /<si\b[^>]*\/>|<si\b[^>]*>([\s\S]*?)<\/si>/g;
-  let m: RegExpExecArray | null;
-  while ((m = siRegex.exec(xml)) !== null) {
-    const inner = m[1];
-    if (inner === undefined) {
-      // Self-closing empty <si/>.
-      strings.push('');
-      continue;
-    }
-    let text = '';
-    const tRegex = /<t\b[^>]*\/>|<t\b[^>]*>([\s\S]*?)<\/t>/g;
-    let t: RegExpExecArray | null;
-    while ((t = tRegex.exec(inner)) !== null) {
-      text += t[1] === undefined ? '' : xmlUnescape(t[1]);
-    }
+  let chars = 0;
+  for (const { body } of elements(xml, 'si')) {
+    checkLimit('maxSharedStrings', strings.length + 1, limits.maxSharedStrings);
+    const text = readText(body, limits, chars);
+    chars += text.length;
     strings.push(text);
   }
   return strings;
 }
 
-/** Map of workbook relationship id -> worksheet part path (relative to xl/). */
-function parseWorkbookRels(xml: string): Map<string, string> {
-  const rels = new Map<string, string>();
-  const relRegex = /<Relationship\b[^>]*\/?>/g;
-  let m: RegExpExecArray | null;
-  while ((m = relRegex.exec(xml)) !== null) {
-    const tag = m[0]!;
+function parseCell({ tag, body }: Element, shared: string[], limits: Limits): XlsxCell {
+  const type = getAttr(tag, 't');
+  if (type === 'inlineStr') return readText(body, limits);
+  for (const value of elements(body, 'v')) {
+    const raw = xmlUnescape(value.body);
+    if (type === 's') return shared[Number(raw)] ?? '';
+    checkLimit('maxCellChars', raw.length, limits.maxCellChars);
+    if (type === 'str' || type === 'e' || type === 'd') return raw;
+    if (raw === '') return null;
+    if (type === 'b') return raw === '1' || raw === 'true';
+    return Number(raw);
+  }
+  return null;
+}
+
+function* cells(xml: string, countRecord?: () => void) {
+  for (const element of elements(xml, 'c')) {
+    countRecord?.();
+    const ref = getAttr(element.tag, 'r');
+    if (ref === undefined) continue;
+    const match = /^([A-Za-z]+)(\d+)$/.exec(ref);
+    if (!match || Number(match[2]) < 1) throw new Error('xlsx: invalid cell reference');
+    yield { row: Number(match[2]) - 1, col: columnLabelToIndex(match[1]!), element };
+  }
+}
+
+interface WorkbookBudget {
+  chars: number;
+  records: number;
+  cells: number;
+}
+
+export type XlsxDiagnosticCode =
+  | 'external' | 'missingSheet' | 'missingAddress' | 'duplicateAddress' | 'merge' | 'unsupported'
+  | 'cachedFormula' | 'uncachedFormula' | 'precision' | 'invalidNumber' | 'missingString' | 'styledNumber';
+export interface XlsxDiagnostic {
+  code: XlsxDiagnosticCode;
+  /** Zero-based coordinates. Workbook-level findings omit sheet. */
+  sheet?: number;
+  row?: number;
+  col?: number;
+}
+export interface InspectedWorkbook extends ReadWorkbook {
+  dateSystem: 1900 | 1904;
+  counts: Partial<Record<XlsxDiagnosticCode, number>>;
+  /** At most 200 details. Counts still include every finding. */
+  diagnostics: XlsxDiagnostic[];
+  totalDiagnostics: number;
+}
+
+function report(book: InspectedWorkbook, code: XlsxDiagnosticCode, sheet?: number, row?: number, col?: number) {
+  book.counts[code] = (book.counts[code] ?? 0) + 1;
+  book.totalDiagnostics++;
+  if (book.diagnostics.length < 200) book.diagnostics.push({ code, sheet, row, col });
+}
+
+function inspectCell(
+  book: InspectedWorkbook, sheet: number, row: number, col: number,
+  { tag, body }: Element, shared: string[], value: XlsxCell,
+): XlsxCell {
+  const type = getAttr(tag, 't');
+  const add = (code: XlsxDiagnosticCode) => report(book, code, sheet, row, col);
+  for (const formula of elements(body, 'f')) {
+    add(value === null ? 'uncachedFormula' : 'cachedFormula');
+    if (/\[[^\]]+\]/.test(formula.body)) add('external');
+  }
+  if (type && !['n', 'inlineStr', 's', 'str', 'e', 'd', 'b'].includes(type)) add('unsupported');
+  for (const raw of elements(body, 'v')) {
+    const input = xmlUnescape(raw.body);
+    if (type === 's' && shared[Number(input)] === undefined) add('missingString');
+    if (typeof value === 'number') {
+      if (getAttr(tag, 's') !== undefined) add('styledNumber');
+      if (!Number.isFinite(value)) {
+        add('invalidNumber');
+        return input;
+      }
+      // Preserve original digits in review mode instead of silently rounding an identifier.
+      if (/^[+-]?0\d/.test(input) || input.replace(/\D/g, '').length > 15) {
+        add('precision');
+        return input;
+      }
+    }
+  }
+  return value;
+}
+
+function parseWorksheet(
+  xml: string, shared: string[], limits: Limits, budget: WorkbookBudget, sheet: number, book?: InspectedWorkbook,
+): XlsxCell[][] {
+  // Count empty row records as well, without materializing them.
+  let rowCount = 0;
+  for (const { tag } of elements(xml, 'row')) {
+    const index = Number(getAttr(tag, 'r') ?? rowCount + 1);
+    if (!Number.isSafeInteger(index) || index < 1) throw new Error('xlsx: invalid row reference');
+    checkLimit('maxRows', Math.max(++rowCount, index), limits.maxRows);
+  }
+
+  // Two passes bound memory even if many records address the same cell.
+  let height = 0;
+  let width = 0;
+  const countRecord = () => checkLimit('maxCells', ++budget.records, limits.maxCells);
+  for (const { row, col } of cells(xml, countRecord)) {
+    checkLimit('maxRows', row + 1, limits.maxRows);
+    checkLimit('maxColumns', col + 1, limits.maxColumns);
+    height = Math.max(height, row + 1);
+    width = Math.max(width, col + 1);
+  }
+  budget.cells += height * width;
+  checkLimit('maxCells', budget.cells, limits.maxCells);
+  const rows = Array.from({ length: height }, () => new Array<XlsxCell>(width).fill(null));
+  const seen = book && new Uint8Array(height * width);
+  if (book) {
+    for (const { tag } of elements(xml, 'mergeCell')) {
+      const first = /^([a-z]+)(\d+)/i.exec(getAttr(tag, 'ref') ?? '');
+      if (first) report(book, 'merge', sheet, Number(first[2]) - 1, columnLabelToIndex(first[1]!));
+      else report(book, 'unsupported', sheet);
+    }
+    if (/<(?:[\w.-]+:)?(?:drawing|oleObjects|controls|hyperlinks|tableParts|extLst)(?=[\s/>])/.test(xml)) {
+      report(book, 'unsupported', sheet);
+    }
+    for (const { tag } of elements(xml, 'c')) {
+      if (getAttr(tag, 'r') === undefined) report(book, 'missingAddress', sheet);
+    }
+  }
+  for (const { row, col, element } of cells(xml)) {
+    let value = parseCell(element, shared, limits);
+    if (book && seen) {
+      const offset = row * width + col;
+      if (seen[offset]) report(book, 'duplicateAddress', sheet, row, col);
+      seen[offset] = 1;
+      value = inspectCell(book, sheet, row, col, element, shared, value);
+    }
+    if (typeof value === 'string') checkLimit('maxDecodedChars', budget.chars += value.length, limits.maxDecodedChars);
+    rows[row]![col] = value;
+  }
+  return rows;
+}
+
+/**
+ * Read an XLSX byte array with configurable bounds. A limit failure throws
+ * ImportLimitError before a workbook is returned. No partial sheets escape.
+ */
+export function readXlsx(bytes: Uint8Array, options: XlsxReadLimits = {}): ReadWorkbook {
+  return decodeXlsx(bytes, options);
+}
+
+/** Review value-only import losses without evaluating formulas or following references. */
+export function inspectXlsx(bytes: Uint8Array, options: XlsxReadLimits = {}): InspectedWorkbook {
+  const book: InspectedWorkbook = { sheets: [], dateSystem: 1900, counts: {}, diagnostics: [], totalDiagnostics: 0 };
+  book.sheets = decodeXlsx(bytes, options, book).sheets;
+  return book;
+}
+
+function decodeXlsx(bytes: Uint8Array, options: XlsxReadLimits, book?: InspectedWorkbook): ReadWorkbook {
+  const limits = resolveLimits(defaultXlsxReadLimits, options);
+  const read = openXlsxArchive(bytes, limits);
+  const workbook = read('xl/workbook.xml');
+  if (workbook === undefined) throw new Error('xlsx: missing xl/workbook.xml');
+  if (book) {
+    for (const { tag } of elements(workbook, 'workbookPr')) {
+      if (['true', '1'].includes(getAttr(tag, 'date1904') ?? '')) book.dateSystem = 1904;
+    }
+    for (const _link of elements(workbook, 'externalReference')) report(book, 'external');
+  }
+  const defs: { name: string; rel: string }[] = [];
+  for (const { tag } of elements(workbook, 'sheet')) {
+    checkLimit('maxSheets', defs.length + 1, limits.maxSheets);
+    defs.push({ name: getAttr(tag, 'name') ?? '', rel: getAttr(tag, 'r:id') ?? getAttr(tag, 'id') ?? '' });
+  }
+
+  // Retain only relationships for declared sheets. Targets are archive keys.
+  const wanted = new Set(defs.map(def => def.rel));
+  const paths = new Map<string, string>();
+  for (const { tag } of elements(read('xl/_rels/workbook.xml.rels') ?? '', 'Relationship')) {
     const id = getAttr(tag, 'Id');
     const target = getAttr(tag, 'Target');
-    if (id !== undefined && target !== undefined) {
-      rels.set(id, target);
+    if (getAttr(tag, 'TargetMode') === 'External') {
+      if (book) report(book, 'external');
+    } else if (id && target && wanted.has(id)) {
+      paths.set(id, target.startsWith('/') ? target.slice(1) : 'xl/' + target);
     }
   }
-  return rels;
-}
-
-interface WorkbookSheet {
-  name: string;
-  relId: string;
-}
-
-/** Read the ordered `<sheet>` list from `xl/workbook.xml`. */
-function parseWorkbook(xml: string): WorkbookSheet[] {
-  const sheets: WorkbookSheet[] = [];
-  const sheetRegex = /<sheet\b[^>]*\/?>/g;
-  let m: RegExpExecArray | null;
-  while ((m = sheetRegex.exec(xml)) !== null) {
-    const tag = m[0]!;
-    const name = getAttr(tag, 'name') ?? '';
-    // r:id is the relationship reference; fall back to a bare id attribute.
-    const relId = getAttr(tag, 'r:id') ?? getAttr(tag, 'id') ?? '';
-    sheets.push({ name, relId });
-  }
-  return sheets;
-}
-
-/** Resolve a single `<c>` cell element into a typed value. */
-function parseCellValue(cellXml: string, openTag: string, shared: string[]): string | number | boolean | null {
-  const type = getAttr(openTag, 't');
-
-  if (type === 'inlineStr') {
-    // <is><t>...</t></is>, possibly multiple <t> runs.
-    let text = '';
-    const tRegex = /<t\b[^>]*\/>|<t\b[^>]*>([\s\S]*?)<\/t>/g;
-    let t: RegExpExecArray | null;
-    while ((t = tRegex.exec(cellXml)) !== null) {
-      text += t[1] === undefined ? '' : xmlUnescape(t[1]);
-    }
-    return text;
-  }
-
-  const vMatch = /<v\b[^>]*>([\s\S]*?)<\/v>/.exec(cellXml);
-  if (vMatch === null) {
-    // No value element (e.g. <c r="A1"/>): treat as empty.
-    return null;
-  }
-  const raw = xmlUnescape(vMatch[1]!);
-
-  if (type === 's') {
-    const index = Number(raw);
-    const resolved = shared[index];
-    return resolved === undefined ? '' : resolved;
-  }
-  if (type === 'b') {
-    return raw === '1' || raw === 'true';
-  }
-  if (type === 'str') {
-    return raw;
-  }
-  // default (no type or t="n"): numeric.
-  return Number(raw);
-}
-
-/** Parse a single worksheet XML part into a dense value matrix. */
-function parseWorksheet(xml: string, shared: string[]): (string | number | boolean | null)[][] {
-  // Collect cells as { row, col, value } first, then size the dense matrix.
-  interface ParsedCell {
-    row: number;
-    col: number;
-    value: string | number | boolean | null;
-  }
-  const cells: ParsedCell[] = [];
-  let maxRow = -1;
-  let maxCol = -1;
-
-  // Match both <c .../> (self-closing) and <c ...>...</c>.
-  const cRegex = /<c\b([^>]*?)(\/>|>([\s\S]*?)<\/c>)/g;
-  let m: RegExpExecArray | null;
-  while ((m = cRegex.exec(xml)) !== null) {
-    const attrs = m[1]!;
-    const openTag = `<c${attrs}>`;
-    const ref = getAttr(openTag, 'r');
-    /* v8 ignore start -- writer always emits r=; defensive for foreign files */
-    if (ref === undefined) {
-      continue;
-    }
-    /* v8 ignore stop */
-    const cellMatch = /^([A-Za-z]+)(\d+)$/.exec(ref);
-    /* v8 ignore start -- malformed reference; defensive for foreign files */
-    if (cellMatch === null) {
-      continue;
-    }
-    /* v8 ignore stop */
-    const col = columnLabelToIndex(cellMatch[1]!);
-    const row = Number(cellMatch[2]!) - 1;
-    const body = m[3] ?? '';
-    const value = parseCellValue(body, openTag, shared);
-    cells.push({ row, col, value });
-    if (row > maxRow) maxRow = row;
-    if (col > maxCol) maxCol = col;
-  }
-
-  if (maxRow < 0) {
-    return [];
-  }
-  const matrix: (string | number | boolean | null)[][] = [];
-  for (let r = 0; r <= maxRow; r++) {
-    matrix.push(new Array<string | number | boolean | null>(maxCol + 1).fill(null));
-  }
-  for (const cell of cells) {
-    matrix[cell.row]![cell.col] = cell.value;
-  }
-  return matrix;
-}
-
-/* ----------------------------------------------------------------------------
- * Entry point
- * ------------------------------------------------------------------------- */
-
-/** Read a `.xlsx` byte array into a {@link ReadWorkbook}. */
-export function readXlsx(bytes: Uint8Array): ReadWorkbook {
-  const entries = readCentralDirectory(bytes);
-
-  const workbookEntry = entries.get('xl/workbook.xml');
-  if (workbookEntry === undefined) {
-    throw new Error('xlsx: missing xl/workbook.xml');
-  }
-  const workbookXml = decoder.decode(readEntry(bytes, workbookEntry));
-  const sheetDefs = parseWorkbook(workbookXml);
-
-  const relsEntry = entries.get('xl/_rels/workbook.xml.rels');
-  const rels =
-    relsEntry === undefined
-      ? new Map<string, string>()
-      : parseWorkbookRels(decoder.decode(readEntry(bytes, relsEntry)));
-
-  const sharedEntry = entries.get('xl/sharedStrings.xml');
-  const shared =
-    sharedEntry === undefined ? [] : parseSharedStrings(decoder.decode(readEntry(bytes, sharedEntry)));
-
-  const sheets: ReadSheet[] = [];
-  for (const def of sheetDefs) {
-    const target = rels.get(def.relId);
-    // Relationship targets are relative to xl/; normalize to a package path.
-    const partPath = target === undefined ? undefined : `xl/${target.replace(/^\/?/, '')}`;
-    const sheetEntry = partPath === undefined ? undefined : entries.get(partPath);
-    if (sheetEntry === undefined) {
-      // Sheet declared but its part is absent: emit an empty sheet.
-      sheets.push({ name: def.name, rows: [] });
-      continue;
-    }
-    const sheetXml = decoder.decode(readEntry(bytes, sheetEntry));
-    sheets.push({ name: def.name, rows: parseWorksheet(sheetXml, shared) });
-  }
-
+  const shared = parseSharedStrings(read('xl/sharedStrings.xml') ?? '', limits);
+  const budget: WorkbookBudget = { records: 0, cells: 0, chars: 0 };
+  const sheets = defs.map(({ name, rel }, sheet) => {
+    const path = paths.get(rel);
+    const xml = path === undefined ? undefined : read(path);
+    if (book && xml === undefined) report(book, 'missingSheet', sheet);
+    return { name, rows: xml === undefined ? [] : parseWorksheet(xml, shared, limits, budget, sheet, book) };
+  });
   return { sheets };
 }

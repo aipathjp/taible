@@ -2,8 +2,8 @@
  * Minimal, dependency-free ZIP writer using the STORED (uncompressed) method.
  *
  * XLSX files are ZIP containers; the spec permits stored entries, so a valid
- * .xlsx can be produced without a DEFLATE implementation. This keeps the
- * package free of any third-party (and any copyleft) code. Files are typically
+ * .xlsx can be produced without a DEFLATE implementation. This avoids an
+ * external compression dependency. Files are typically
  * small XML parts, so the lack of compression is acceptable for export.
  */
 

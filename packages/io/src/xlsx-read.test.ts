@@ -341,3 +341,129 @@ describe('readXlsx error handling', () => {
     expect(() => readXlsx(bytes)).toThrow(/unsupported compression method 99/);
   });
 });
+
+describe('bounded XLSX imports', () => {
+  const book = { name: 'xl/workbook.xml', data: enc('<workbook><sheet name="Stock" r:id="w"/></workbook>') };
+  const relationships = {
+    name: 'xl/_rels/workbook.xml.rels',
+    data: enc('<Relationships><Relationship Id="w" Target="/xl/worksheets/data.xml"/></Relationships>'),
+  };
+  const file = (xml: string, shared?: string) => buildZip([
+    book, relationships, { name: 'xl/worksheets/data.xml', data: enc(xml), deflate: true },
+    ...(shared === undefined ? [] : [{ name: 'xl/sharedStrings.xml', data: enc(shared), deflate: true }]),
+  ]);
+  const entryView = (bytes: Uint8Array) => {
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.length);
+    const end = bytes.length - 22;
+    return { view, end, directory: view.getUint32(end + 16, true) };
+  };
+
+  it('accepts exact bounds and reports the exceeded key without a sheet name or cell text', () => {
+    const bytes = buildZip([book]);
+    expect(readXlsx(bytes, {
+      maxInputBytes: bytes.length, maxEntries: 1, maxSheets: 1,
+      maxEntryBytes: book.data.length, maxTotalBytes: book.data.length,
+    }).sheets).toEqual([{ name: 'Stock', rows: [] }]);
+    expect(() => readXlsx(bytes, { maxInputBytes: bytes.length - 1 })).toThrow(/maxInputBytes/);
+    expect(() => readXlsx(bytes, { maxEntries: 0 })).toThrow(/maxEntries/);
+    expect(() => readXlsx(bytes, { maxSheets: 0 })).toThrow(/maxSheets/);
+    expect(() => readXlsx(bytes, { maxEntryBytes: book.data.length - 1 })).toThrow(/maxEntryBytes/);
+    expect(() => readXlsx(bytes, { maxTotalBytes: book.data.length - 1 })).toThrow(/maxTotalBytes/);
+    expect(() => readXlsx(bytes, { maxRows: -1 })).toThrow(/maxRows/);
+    const sample = matrixToXlsx([['private value']], 'private name');
+    let failure: unknown;
+    try { readXlsx(sample, { maxCellChars: 4 }); } catch (error) { failure = error; }
+    expect(failure).toMatchObject({ name: 'ImportLimitError', limit: 'maxCellChars', maximum: 4 });
+    expect(String(failure)).not.toContain('private');
+  });
+
+  it.each([false, true])('charges real output even with a smaller declared length (compressed %s)', deflate => {
+    const bytes = buildZip([{ ...book, deflate }]);
+    const { view, directory } = entryView(bytes);
+    view.setUint32(directory + 24, 1, true);
+    expect(() => readXlsx(bytes, { maxEntryBytes: 5 })).toThrow(/maxEntryBytes/);
+    expect(() => readXlsx(bytes, { maxTotalBytes: 5 })).toThrow(/maxTotalBytes/);
+    expect(() => readXlsx(bytes)).toThrow(/corrupt archive entry/);
+  });
+
+  it('counts a second expansion of the same worksheet against the workbook byte limit', () => {
+    const bookTwice = { ...book, data: enc('<workbook><sheet r:id="w"/><sheet r:id="w"/></workbook>') };
+    const sheet = { name: 'xl/worksheets/data.xml', data: enc('<c r="A1"><v>12</v></c>'), deflate: true };
+    const bytes = buildZip([bookTwice, relationships, sheet]);
+    const cost = bookTwice.data.length + relationships.data.length + sheet.data.length * 2;
+    expect(() => readXlsx(bytes, { maxTotalBytes: cost - 1 })).toThrow(/maxTotalBytes/);
+    expect(readXlsx(bytes, { maxTotalBytes: cost }).sheets.map(s => s.rows)).toEqual([[[12]], [[12]]]);
+  });
+
+  it('rejects inconsistent ZIP records, encrypted entries, duplicates and a damaged payload', () => {
+    expect(() => readXlsx(buildZip([book, book]))).toThrow(/duplicate archive entry/);
+    const inconsistent = (change: (info: ReturnType<typeof entryView>) => void) => {
+      const bytes = buildZip([book]);
+      change(entryView(bytes));
+      return () => readXlsx(bytes);
+    };
+    expect(inconsistent(({ view, end }) => view.setUint32(end + 12, 1, true))).toThrow(/directory size/);
+    expect(inconsistent(({ view, end }) => view.setUint16(end + 8, 2, true))).toThrow(/directory size/);
+    expect(inconsistent(({ view, end }) => {
+      view.setUint16(end + 8, 0, true);
+      view.setUint16(end + 10, 0, true);
+    })).toThrow(/directory count/);
+    expect(inconsistent(({ view, directory }) => view.setUint16(directory + 28, 500, true))).toThrow(/truncated directory/);
+    expect(inconsistent(({ view, directory }) => view.setUint32(directory + 42, directory, true))).toThrow(/local file header/);
+    expect(inconsistent(({ view }) => view.setUint16(6, 1, true))).toThrow(/encrypted archive/);
+    expect(inconsistent(({ view }) => view.setUint16(28, 999, true))).toThrow(/inconsistent local/);
+    expect(inconsistent(({ view }) => view.setUint16(8, 8, true))).toThrow(/inconsistent local/);
+    expect(inconsistent(({ view }) => view.setUint8(30, 88))).toThrow(/inconsistent local/);
+    expect(inconsistent(({ view, directory }) => view.setUint8(directory - 1, 0))).toThrow(/corrupt archive entry/);
+  });
+
+  it('bounds shared string count and decoded UTF-16 characters across rich-text runs', () => {
+    const shared = '<sst><si><r><t>AB</t></r><r><t>C</t></r></si><si><t>&#x1F4A1;</t></si><si/></sst>';
+    const bytes = file('<c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c>', shared);
+    expect(readXlsx(bytes, { maxSharedStrings: 3, maxSharedStringChars: 5, maxCellChars: 3 }).sheets[0]!.rows)
+      .toEqual([['ABC', '💡']]);
+    expect(() => readXlsx(bytes, { maxSharedStrings: 2 })).toThrow(/maxSharedStrings/);
+    expect(() => readXlsx(bytes, { maxSharedStringChars: 4 })).toThrow(/maxSharedStringChars/);
+    expect(() => readXlsx(bytes, { maxCellChars: 2 })).toThrow(/maxCellChars/);
+    expect(() => readXlsx(file('<c r="B1" t="str"><v>123</v></c>'), { maxCellChars: 2 })).toThrow(/maxCellChars/);
+  });
+
+  it('checks visual dimensions, duplicate cell records and aggregate rectangular allocation including gaps', () => {
+    const sparse = file('<row r="2"><c r="C2"><v>7</v></c></row>');
+    expect(readXlsx(sparse, { maxRows: 2, maxColumns: 3, maxCells: 6 }).sheets[0]!.rows)
+      .toEqual([[null, null, null], [null, null, 7]]);
+    expect(() => readXlsx(sparse, { maxColumns: 2 })).toThrow(/maxColumns/);
+    expect(() => readXlsx(sparse, { maxRows: 1 })).toThrow(/maxRows/);
+    expect(() => readXlsx(sparse, { maxCells: 5 })).toThrow(/maxCells/);
+    expect(() => readXlsx(file('<c r="A100001"/>'))).toThrow(/maxRows/);
+    expect(() => readXlsx(file('<c r="XFE1"/>'))).toThrow(/maxColumns/);
+    expect(() => readXlsx(file('<c r="Z100000"/>'))).toThrow(/maxCells/);
+    expect(() => readXlsx(file('<c r="A1"/><c r="A1"/>'), { maxCells: 1 })).toThrow(/maxCells/);
+    expect(() => readXlsx(file('<c/><c/>'), { maxCells: 1 })).toThrow(/maxCells/);
+    const multi = writeXlsx({ sheets: [{ name: 'One', rows: [[1]] }, { name: 'Two', rows: [[], [null, 2]] }] });
+    expect(() => readXlsx(multi, { maxCells: 4 })).toThrow(/maxCells/);
+    expect(readXlsx(multi, { maxCells: 5 }).sheets).toHaveLength(2);
+  });
+
+  it('reads cached formula results as values, keeps text literal, and ignores external relationships', () => {
+    const bytes = file("<row><c/><c r='A1'><f>1+1</f><v>7</v></c><c r='B1'><f>2+2</f><v/></c>" +
+      "<c r='C1' t='str'><v>=1+1</v></c><c r='D1' t='e'><v>#N/A</v></c>" +
+      "<c r='E1' t='d'><v>2025-04-01</v></c></row>");
+    expect(readXlsx(bytes).sheets[0]!.rows).toEqual([[7, null, '=1+1', '#N/A', '2025-04-01']]);
+    const external = buildZip([book,
+      { ...relationships, data: enc('<Relationship Id="w" TargetMode="External" Target="worksheets/data.xml"/>') },
+      { name: 'xl/worksheets/data.xml', data: enc('<c r="A1"><v>12</v></c>') },
+    ]);
+    expect(readXlsx(external).sheets[0]!.rows).toEqual([]);
+  });
+
+  it('rejects broken element boundaries and invalid references without raw values in errors', () => {
+    for (const xml of ['</c>', '<c r="A1"><c r="B2"/>', '<c r="A1">']) {
+      expect(() => readXlsx(file(xml))).toThrow(/xlsx:/);
+    }
+    expect(() => readXlsx(file('<c r="A0"/>'))).toThrow(/invalid cell reference/);
+    expect(() => readXlsx(file('<c r="broken"/>'))).toThrow(/invalid cell reference/);
+    expect(() => readXlsx(file('<row r="0"/>'))).toThrow(/invalid row reference/);
+    expect(() => readXlsx(file('<c r="A1" t="inlineStr"><is><t>&#x110000;</t></is></c>'))).toThrow(/invalid character/);
+  });
+});
