@@ -66,7 +66,15 @@ export default function EditorsPage(): React.ReactElement {
                 Row {row + 1}, Col {col + 1}
               </div>
               <div style={{ marginBottom: 10 }}>Value: {controller.getDisplay(row, col) || '(empty)'}</div>
-              <button type="button" onClick={close}>
+              <button
+                type="button"
+                onClick={close}
+                onKeyDown={event => {
+                  // Keep the anchored popup still while its only button has focus.
+                  if (event.nativeEvent.isComposing || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
+                  if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(event.key)) event.preventDefault();
+                }}
+              >
                 Close
               </button>
             </div>
