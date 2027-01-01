@@ -24,6 +24,8 @@
 
 import { IndexMapper } from './index-mapper.js';
 import { sortPhysicalOrder, type SortConfig } from './sort.js';
+import { validateSortConfigs } from './sort-keys.js';
+import type { ColumnPresentation } from './auto-filter.js';
 import { filteredHiddenRows, type ColumnFilter } from './filter.js';
 
 /** A physical cell address (row + column in the underlying data source). */
@@ -75,10 +77,17 @@ export class DataView {
    */
   applySort(
     getValue: (physicalRow: number, col: number) => unknown,
-    configs: SortConfig[],
+    configs: readonly SortConfig[],
+    presentation?: ColumnPresentation,
   ): void {
-    const order = sortPhysicalOrder(this.rows.length, getValue, configs);
-    this.rows.setOrder(order);
+    if (Array.isArray(configs) && configs.length === 0) {
+      // Empty lists are still subject to the same plain-data checks.
+      validateSortConfigs(configs);
+      this.rows.resetOrder();
+    } else {
+      const order = sortPhysicalOrder(this.rows.length, getValue, configs, undefined, presentation);
+      this.rows.setOrder(order);
+    }
     this.emit();
   }
 
@@ -90,8 +99,9 @@ export class DataView {
   applyFilter(
     getValue: (physicalRow: number, col: number) => unknown,
     filters: ColumnFilter[],
+    presentation?: ColumnPresentation,
   ): void {
-    const nextHidden = filteredHiddenRows(this.rows.length, getValue, filters);
+    const nextHidden = filteredHiddenRows(this.rows.length, getValue, filters, presentation);
     this.rows.setHidden(this.filterHidden, false);
     this.rows.setHidden(nextHidden, true);
     this.filterHidden = nextHidden;

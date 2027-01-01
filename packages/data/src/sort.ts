@@ -1,3 +1,8 @@
+import type { DateSystem } from './filter-date.js';
+import type { TextNormalization } from './filter-text.js';
+import type { ColumnPresentation, FormatMatch } from './auto-filter.js';
+import { orderedRows, validateSortConfigs } from './sort-keys.js';
+
 /**
  * Sort model — turns one or more column sort directives into a *physical* row
  * order suitable for `IndexMapper.setOrder`.
@@ -29,6 +34,14 @@ export interface SortConfig {
   col: number;
   /** Ascending or descending. */
   direction: SortDirection;
+  mode?: 'auto' | 'number' | 'date' | 'text' | 'display' | 'natural';
+  caseSensitive?: boolean;
+  normalize?: TextNormalization;
+  dateSystem?: DateSystem;
+  locale?: 'ja' | 'en';
+  customOrder?: readonly string[];
+  /** Matching cells first in ascending order or last in descending order. */
+  format?: FormatMatch;
 }
 
 /**
@@ -129,35 +142,23 @@ export function defaultComparator(a: unknown, b: unknown): number {
 export function sortPhysicalOrder(
   rowCount: number,
   getValue: (physicalRow: number, col: number) => unknown,
-  configs: SortConfig[],
+  configs: readonly SortConfig[],
   comparatorFor?: (col: number) => CellComparator,
+  presentation: ColumnPresentation = {},
 ): number[] {
-  const order: number[] = [];
-  for (let i = 0; i < rowCount; i++) {
-    order.push(i);
-  }
-  if (configs.length === 0) {
-    return order;
-  }
-
-  const comparators = configs.map((c) => comparatorFor?.(c.col) ?? defaultComparator);
-
-  order.sort((ra, rb) => {
-    for (let i = 0; i < configs.length; i++) {
-      const cfg = configs[i]!;
-      const cmp = comparators[i]!;
-      const result = cmp(getValue(ra, cfg.col), getValue(rb, cfg.col));
-      if (result !== 0) {
-        return cfg.direction === 'desc' ? -result : result;
-      }
-    }
-    // Stable tie-break by original physical index.
-    return ra - rb;
-  });
-
-  return order;
+  return orderedRows(rowCount, getValue, configs, defaultComparator, comparatorFor, presentation);
 }
 
+/** Return the next sort without mutating the current list on failure. */
+export function toggleSortConfig(current: readonly SortConfig[], col: number, additive = false): SortConfig[] {
+  const existing = current.find(c => c.col === col);
+  if (existing?.direction === 'desc') return additive ? current.filter(c => c.col !== col) : [];
+  const entry: SortConfig = existing ? { ...existing, direction: 'desc' } : { col, direction: 'asc' };
+  const configs = !additive ? [entry] : existing
+    ? current.map(c => c === existing ? entry : c)
+    : [...current, entry];
+  return validateSortConfigs(configs);
+}
 /**
  * Stateful, observable holder of the active sort. Cycles a column through
  * none → asc → desc → none, supports additive multi-column sorting, and emits
@@ -174,24 +175,7 @@ export class SortModel {
    *   preserving the others.
    */
   toggle(col: number, additive = false): void {
-    const existing = this.configs.find((c) => c.col === col);
-    const nextDirection: SortDirection | undefined =
-      existing === undefined ? 'asc' : existing.direction === 'asc' ? 'desc' : undefined;
-
-    if (additive) {
-      if (nextDirection === undefined) {
-        this.configs = this.configs.filter((c) => c.col !== col);
-      } else if (existing === undefined) {
-        this.configs = [...this.configs, { col, direction: nextDirection }];
-      } else {
-        this.configs = this.configs.map((c) =>
-          c.col === col ? { col, direction: nextDirection } : c,
-        );
-      }
-    } else {
-      this.configs = nextDirection === undefined ? [] : [{ col, direction: nextDirection }];
-    }
-
+    this.configs = toggleSortConfig(this.configs, col, additive);
     this.emit();
   }
 
@@ -201,8 +185,8 @@ export class SortModel {
   }
 
   /** Replace the active sort configs, in priority order. */
-  setConfigs(configs: SortConfig[]): void {
-    this.configs = configs.map((c) => ({ ...c }));
+  setConfigs(configs: readonly SortConfig[]): void {
+    this.configs = validateSortConfigs(configs);
     this.emit();
   }
 

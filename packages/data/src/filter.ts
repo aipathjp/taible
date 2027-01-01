@@ -26,6 +26,9 @@
  * plus a subscription mechanism mirroring {@link IndexMapper}.
  */
 
+import type { CellValue } from '@ai-path/tb-core';
+import { compileAutoFilter, type AutoFilter, type ColumnPresentation } from './auto-filter.js';
+
 export type FilterCondition =
   | { kind: 'equals'; value: unknown }
   | { kind: 'notEquals'; value: unknown }
@@ -43,6 +46,8 @@ export type FilterCondition =
 export interface ColumnFilter {
   col: number;
   conditions: FilterCondition[];
+  /** Optional additional typed filter, intersected with legacy conditions. */
+  auto?: AutoFilter;
   /** How this column's conditions combine. Defaults to `'and'`. */
   conjunction?: 'and' | 'or';
 }
@@ -54,6 +59,7 @@ function isEmpty(value: unknown): boolean {
 
 /** Coerce a cell to a finite number, or `undefined` if it is not numeric. */
 function toNumber(value: unknown): number | undefined {
+  if (isEmpty(value) || typeof value === 'boolean') return undefined;
   const n = Number(value);
   return Number.isFinite(n) ? n : undefined;
 }
@@ -98,24 +104,29 @@ export function matchesCondition(value: unknown, cond: FilterCondition): boolean
   }
 }
 
-/**
- * Does a row satisfy a single column filter? A filter with no conditions is
- * vacuously satisfied. Conditions combine by the filter's conjunction
- * (default `'and'`).
- */
-function rowSatisfiesFilter(
-  physicalRow: number,
+/** Compile set membership once per pass, not once per row for large selections. */
+function compileFilter(
   filter: ColumnFilter,
   getValue: (physicalRow: number, col: number) => unknown,
-): boolean {
-  if (filter.conditions.length === 0) {
-    return true;
-  }
-  const value = getValue(physicalRow, filter.col);
-  if (filter.conjunction === 'or') {
-    return filter.conditions.some((c) => matchesCondition(value, c));
-  }
-  return filter.conditions.every((c) => matchesCondition(value, c));
+  rowCount: number,
+  presentation?: ColumnPresentation,
+): (row: number) => boolean {
+  const automatic = filter.auto && compileAutoFilter(filter.auto, {
+    ...presentation, col: filter.col, rowCount, getValue: (r, c) => getValue(r, c) as CellValue,
+  });
+  const conditions = filter.conditions.map((condition) => {
+    if (condition.kind !== 'in') return (value: unknown) => matchesCondition(value, condition);
+    const allowed = new Set(condition.values);
+    return (value: unknown) => allowed.has(value);
+  });
+  return (row) => {
+    if (automatic && !automatic(row)) return false;
+    if (conditions.length === 0) return true;
+    const value = getValue(row, filter.col);
+    return filter.conjunction === 'or'
+      ? conditions.some((matches) => matches(value))
+      : conditions.every((matches) => matches(value));
+  };
 }
 
 /**
@@ -127,13 +138,15 @@ export function filteredHiddenRows(
   rowCount: number,
   getValue: (physicalRow: number, col: number) => unknown,
   filters: ColumnFilter[],
+  presentation?: ColumnPresentation,
 ): number[] {
   if (filters.length === 0) {
     return [];
   }
+  const tests = filters.map((filter) => compileFilter(filter, getValue, rowCount, presentation));
   const hidden: number[] = [];
   for (let row = 0; row < rowCount; row++) {
-    const keep = filters.every((f) => rowSatisfiesFilter(row, f, getValue));
+    const keep = tests.every((matches) => matches(row));
     if (!keep) {
       hidden.push(row);
     }
@@ -170,6 +183,16 @@ export class FilterModel {
   clear(): void {
     this.filters.clear();
     this.emit();
+  }
+
+  /** Direct look-up for a header without sorting or scanning all active filters. */
+  get(col: number): ColumnFilter | undefined {
+    return this.filters.get(col);
+  }
+
+  /** Whether a physical column has an active filter. */
+  has(col: number): boolean {
+    return this.filters.has(col);
   }
 
   /** All active filters, in ascending column order. */
