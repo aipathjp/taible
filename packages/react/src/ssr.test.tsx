@@ -30,3 +30,27 @@ describe('SSR safety', () => {
     }
   });
 });
+
+it('server-renders text identifiers and inert labels with their original characters', async () => {
+  const { GridController, TaibleGrid, renderStaticTable } = await import('./index.js');
+  const sheet = new GridController({ rowCount: 0, colCount: 0, formulaPolicy: 'literal' });
+  const columns = [{ headerName: 'Code', field: 'code', preserveText: true }];
+  sheet.setRecords([{ code: '0012' }, { code: '=1+2' }, { code: '<x>' }], columns);
+  expect(renderToStaticMarkup(createElement(TaibleGrid, { controller: sheet, columns }))).toContain('lattica-grid');
+  const html = renderToStaticMarkup(renderStaticTable(sheet, columns));
+  expect(html).toContain('0012');
+  expect(html).toContain('=1+2');
+  expect(html).toContain('&lt;x&gt;');
+});
+
+it('server-renders controlled column choices from approved display settings', async () => {
+  const { TaibleDesignPanel, tablePresentation } = await import('./index.js');
+  const value = [{ column: 'sku', role: 'code' }] as const;
+  const { design } = tablePresentation({ columnRoles: value }, ['sku']);
+  const html = renderToStaticMarkup(createElement(TaibleDesignPanel, {
+    design, onChange() {},
+    columnWidths: { columns: [{ column: 'sku', label: 'Reference' }], value, onChange() {} },
+  }));
+  expect(html).toContain('Reference');
+  expect(html).toContain('Width preset');
+});
