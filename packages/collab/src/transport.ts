@@ -8,10 +8,11 @@
 import type { CellOp } from './crdt.js';
 import type { PresenceState } from './presence.js';
 
-export type CollabMessage =
+export type CollabMessage = { readonly documentId?: string } & (
   | { readonly type: 'op'; readonly op: CellOp }
   | { readonly type: 'presence'; readonly state: PresenceState }
-  | { readonly type: 'leave'; readonly site: string };
+  | { readonly type: 'leave'; readonly site: string }
+);
 
 export type MessageHandler = (message: CollabMessage) => void;
 
