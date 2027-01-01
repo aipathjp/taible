@@ -1,4 +1,5 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
+import { DependencyGraph } from './dependency-graph.js';
 import { SheetEngine } from './engine.js';
 import { FormulaError } from './errors.js';
 import type { FunctionImpl } from './evaluator.js';
@@ -27,6 +28,110 @@ describe('literals', () => {
 
   it('returns null for an unset cell', () => {
     expect(new SheetEngine().getValue(A(5, 5))).toBeNull();
+  });
+});
+
+describe('independent cell writes', () => {
+  it('reports a fresh seed even for a repeated write or clearing an empty cell', () => {
+    const e = new SheetEngine();
+    const cell = A(3, 5);
+    for (const raw of [null, 0, -0, false, '', '00053', '=', 'text', null]) {
+      const first = e.setContent(cell, raw);
+      const next = e.setContent(cell, raw);
+      expect([...first]).toEqual(['3,5']);
+      expect([...next]).toEqual(['3,5']);
+      expect(next).not.toBe(first);
+      expect(e.getValue(cell)).toBe(raw);
+      expect(e.getContent(cell)).toBe(raw);
+      expect(e.size).toBe(raw === null ? 0 : 1);
+    }
+  });
+
+  it('avoids graph work on ordinary imports and unrelated updates in a mixed sheet', () => {
+    const e = new SheetEngine();
+    const clear = vi.spyOn(DependencyGraph.prototype, 'clear');
+    const walk = vi.spyOn(DependencyGraph.prototype, 'collectAffected');
+    try {
+      for (let row = 0; row < 10_000; row++) e.setContent(A(row, 0), row);
+      expect(e.size).toBe(10_000);
+      expect(walk).not.toHaveBeenCalled();
+      expect(clear).not.toHaveBeenCalled();
+      e.setContent(A(0, 1), '=A1+1');
+      walk.mockClear();
+      clear.mockClear();
+      e.setContent(A(1, 0), false);
+      e.setContent(A(2, 0), null);
+      expect(walk).not.toHaveBeenCalled();
+      expect(clear).not.toHaveBeenCalled();
+      expect([...e.setContent(A(0, 0), 8)]).toEqual(['0,0', '0,1']);
+      expect(e.getValue(A(0, 1))).toBe(9);
+      expect(walk).toHaveBeenCalledOnce();
+    } finally {
+      walk.mockRestore();
+      clear.mockRestore();
+    }
+  });
+
+  it('reevaluates a dependent function even when the seed value repeats', () => {
+    let calls = 0;
+    const functions = new Map<string, FunctionImpl>([['TICK', () => ++calls]]);
+    const e = new SheetEngine({ functions });
+    e.setContent(A(0, 0), 1);
+    e.setContent(A(0, 1), '=A1+TICK()');
+    expect(e.getValue(A(0, 1))).toBe(2);
+    expect([...e.setContent(A(0, 0), 1)]).toEqual(['0,0', '0,1']);
+    expect(e.getValue(A(0, 1))).toBe(3);
+  });
+
+  it('retains notification order while replacing references and parse errors with literals', () => {
+    const e = new SheetEngine();
+    e.setContent(A(0, 0), 1);
+    e.setContent(A(0, 1), '=A1*2');
+    e.setContent(A(0, 2), '=A1*3');
+    e.setContent(A(0, 3), '=B1+C1');
+    expect([...e.setContent(A(0, 0), 2)]).toEqual(['0,0', '0,1', '0,2', '0,3']);
+    expect([...e.setContent(A(0, 1), false)]).toEqual(['0,1', '0,3']);
+    expect([...e.setContent(A(0, 2), '=1+')]).toEqual(['0,2', '0,3']);
+    expect(e.getContent(A(0, 2))).toBe('=1+');
+    expect(e.getValue(A(0, 3))).toMatchObject({ type: '#ERROR!' });
+    expect([...e.setContent(A(0, 0), 5)]).toEqual(['0,0']);
+    expect([...e.setContent(A(0, 2), '00053')]).toEqual(['0,2', '0,3']);
+    expect(e.getValue(A(0, 2))).toBe('00053');
+    expect(e.getValue(A(0, 3))).toBe(53);
+    expect(e.size).toBe(4);
+  });
+});
+
+describe('cell formula policy', () => {
+  it('keeps formula-like data inert, including invalid syntax, spilling arrays and registered functions', () => {
+    let calls = 0;
+    const functions = new Map<string, FunctionImpl>([['PING', () => ++calls]]);
+    const e = new SheetEngine({ formulaPolicy: 'literal', functions });
+    expect(e.formulaPolicy).toBe('literal');
+    for (const raw of ['=', '=A1', '=1+2', '=SEQUENCE(5)', '=(', '=PING()']) {
+      e.setContent(A(0, 0), raw);
+      expect(e.getValue(A(0, 0))).toBe(raw);
+      expect(e.getContent(A(0, 0))).toBe(raw);
+      expect(e.getValue(A(1, 0))).toBeNull();
+    }
+    expect(calls).toBe(0);
+    expect(e.evaluateFormula('=PING()')).toBe(1);
+    expect(e.evaluateFormula('=A1')).toBe('=PING()');
+    expect(calls).toBe(1);
+    expect(Reflect.set(e, 'formulaPolicy', 'allow')).toBe(false);
+    e.setContent(A(0, 1), '=PING()');
+    expect(calls).toBe(1);
+  });
+
+  it('allows trusted cells by default and rejects unknown policies', () => {
+    for (const e of [new SheetEngine(), new SheetEngine({ formulaPolicy: 'allow' })]) {
+      expect(e.formulaPolicy).toBe('allow');
+      e.setContent(A(0, 0), '=3+4');
+      expect(e.getValue(A(0, 0))).toBe(7);
+    }
+    for (const policy of [false, 'execute', null]) {
+      expect(() => new SheetEngine({ formulaPolicy: policy as never })).toThrow(TypeError);
+    }
   });
 });
 
@@ -220,5 +325,45 @@ describe('custom function registry', () => {
     const e = new SheetEngine({ functions });
     e.setContent(A(0, 0), '=DOUBLE(21)');
     expect(e.getValue(A(0, 0))).toBe(42);
+  });
+});
+
+describe('resetting sheet storage', () => {
+  it('removes every address and dependency while preserving registered definitions', () => {
+    class ReloadableSheet extends SheetEngine {
+      reset() { this.resetCells(); }
+    }
+    const functions = new Map<string, FunctionImpl>([
+      ['DOUBLE', (args, evaluate) => (evaluate(args[0]!) as number) * 2],
+    ]);
+    const e = new ReloadableSheet({ functions });
+    e.defineName('ScaleFactor', '=3');
+    e.defineTable('Amounts', { row: 0, col: 0, rowCount: 1, headers: ['Units'] });
+    e.setContent(A(0, 0), 7);
+    e.setContent(A(0, 1), 8);
+    e.setContent(A(0, 2), '=A1:B1');
+    e.setContent(A(0, 4), '=D1*2');
+    e.setContent(A(0, 5), '=1+');
+    e.setContent(A(999999, 200), 25);
+    expect(e.getValue(A(0, 4))).toBe(16);
+
+    e.reset();
+    expect(e.size).toBe(0);
+    for (const address of [A(0, 0), A(0, 2), A(0, 3), A(0, 4), A(0, 5), A(999999, 200)]) {
+      expect(e.getContent(address)).toBeNull();
+      expect(e.getValue(address)).toBeNull();
+    }
+    e.setContent(A(1, 0), '=DOUBLE(ScaleFactor)');
+    expect(e.getValue(A(1, 0))).toBe(6);
+    const collect = vi.spyOn(DependencyGraph.prototype, 'collectAffected');
+    try {
+      e.setContent(A(0, 0), 9);
+      e.setContent(A(0, 3), 15);
+      expect(collect).not.toHaveBeenCalled();
+    } finally {
+      collect.mockRestore();
+    }
+    e.setContent(A(0, 1), '=Amounts[Units]');
+    expect(e.getValue(A(0, 1))).toBe(9);
   });
 });

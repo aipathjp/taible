@@ -18,6 +18,23 @@ describe('DependencyGraph edges', () => {
     expect([...g.getDependents('A')]).toEqual(['C']);
   });
 
+  it('releases unused reverse sets and keeps the order of shared dependents', () => {
+    const g = new DependencyGraph();
+    const absent = g.getDependents('missing');
+    g.setPrecedents('B', ['A', 'X']);
+    g.setPrecedents('C', ['A']);
+    g.setPrecedents('B', ['A', 'Y']);
+    expect([...g.getDependents('A')]).toEqual(['C', 'B']);
+    expect(g.getDependents('X')).toBe(absent);
+    g.clear('B');
+    expect(g.getDependents('Y')).toBe(absent);
+    expect([...g.getDependents('A')]).toEqual(['C']);
+    g.clear('C');
+    expect(g.getDependents('A')).toBe(absent);
+    g.clear('C');
+    expect(g.getPrecedents('C').size).toBe(0);
+  });
+
   it('retains self-loops so cycles can be detected', () => {
     const g = new DependencyGraph();
     g.setPrecedents('A', ['A', 'B']);

@@ -92,6 +92,26 @@ describe('spill — basic', () => {
 });
 
 describe('spill — blocking (#SPILL!)', () => {
+  it('watches falsy literals and parse errors that temporarily block a spilled slot', () => {
+    const e = new SheetEngine();
+    const anchor = A(0, 0);
+    const slot = A(0, 1);
+    const dependent = A(0, 2);
+    e.setContent(anchor, '=SEQUENCE(1,2)');
+    e.setContent(dependent, '=B1*2');
+    for (const raw of [false, 0, '', '=1+']) {
+      expect([...e.setContent(slot, raw)]).toEqual(['0,1', '0,0', '0,2']);
+      expect(e.getContent(slot)).toBe(raw);
+      expect(e.getValue(anchor)).toMatchObject({ type: '#SPILL!' });
+      expect(e.size).toBe(3);
+      expect([...e.setContent(slot, null)]).toEqual(['0,1', '0,0', '0,2']);
+      expect(e.getContent(slot)).toBeNull();
+      expect(e.getValue(slot)).toBe(2);
+      expect(e.getValue(dependent)).toBe(4);
+      expect(e.size).toBe(2);
+    }
+  });
+
   it('reports #SPILL! when a target cell holds its own content', () => {
     const e = new SheetEngine();
     seedBlock(e);
@@ -239,5 +259,147 @@ describe('spill — interaction with errors & cycles', () => {
     expect(e.getValue(A(0, 2))).toBe(1);
     const spilled = e.getValue(A(1, 2));
     expect(FormulaError.is(spilled) && spilled.type).toBe('#DIV/0!');
+  });
+});
+
+describe('spill — withdrawing and reclaiming slots', () => {
+  it.each([
+    { replacement: 9, result: 9 },
+    { replacement: null, result: null },
+    { replacement: '=SEQUENCE(1,1)', result: 1 },
+    { replacement: '=1+', result: '#ERROR!' },
+    { replacement: '=1/0', result: '#DIV/0!' },
+    { replacement: '=A1+1', result: '#CYCLE!' },
+    { replacement: '=B1+1', result: 1 },
+    { replacement: '=C1+1', result: 11 },
+    { replacement: '=SEQUENCE(1,2,B1+1)', result: '#CYCLE!' },
+    { replacement: '=SEQUENCE(1,2,C1+1)', result: '#CYCLE!' },
+  ])('recalculates readers of a lost slot when the anchor becomes $replacement', ({ replacement, result }) => {
+    const e = new SheetEngine();
+    const anchor = A(0, 0);
+    const values = () => [1, 2, 3, 4].map((col) => e.getValue(A(0, col)));
+    e.setContent(anchor, '=SEQUENCE(1,2)');
+    e.setContent(A(0, 2), '=B1+10');
+    e.setContent(A(0, 3), '=C1+1');
+    e.setContent(A(0, 4), '=B1*0');
+    expect(values()).toEqual([2, 12, 13, 0]);
+
+    const changes = ['0,0', '0,1', '0,2', '0,3'];
+    expect([...e.setContent(anchor, replacement)]).toEqual(changes);
+    expect(e.getContent(anchor)).toBe(replacement);
+    const actual = e.getValue(anchor);
+    expect(FormulaError.is(actual) ? actual.type : actual).toBe(result);
+    expect(values()).toEqual([null, 10, 11, 0]);
+
+    expect([...e.setContent(anchor, '=SEQUENCE(1,2)')]).toEqual(changes);
+    expect(values()).toEqual([2, 12, 13, 0]);
+  });
+
+  it('reports only the changed part when shrinking and expanding across rows', () => {
+    const e = new SheetEngine();
+    const anchor = A(0, 0);
+    e.setContent(anchor, '=SEQUENCE(2,2)');
+    e.setContent(A(0, 3), '=SUM(A2:B2)');
+    e.setContent(A(0, 4), '=B1*2');
+    expect([...e.setContent(anchor, '=SEQUENCE(2,2)')]).toEqual(['0,0']);
+
+    const changes = ['0,0', '1,0', '1,1', '0,3'];
+    expect([...e.setContent(anchor, '=SEQUENCE(1,2)')]).toEqual(changes);
+    expect(e.getValue(A(0, 3))).toBe(0);
+    expect(e.getValue(A(0, 4))).toBe(4);
+    expect([...e.setContent(anchor, '=SEQUENCE(2,2)')]).toEqual(changes);
+    expect(e.getValue(A(0, 3))).toBe(7);
+  });
+
+  it('omits transient changes to overlapping slots and their readers', () => {
+    const e = new SheetEngine();
+    e.setContent(A(0, 0), '=SEQUENCE(1,3)');
+    e.setContent(A(0, 3), '=C1+1');
+    e.setContent(A(0, 4), '=B1+10');
+    // The new anchor needs D1 to read an empty C1 before it can restore B1.
+    const changed = e.setContent(A(0, 0), '=SEQUENCE(1,2,D1)');
+    expect([...changed]).toEqual(['0,0', '0,2', '0,3']);
+    expect([0, 1, 2, 3, 4].map((c) => e.getValue(A(0, c)))).toEqual([1, 2, null, 1, 12]);
+  });
+
+  it('reports a released slot even when its old array value was blank', () => {
+    const e = new SheetEngine();
+    e.setContent(A(0, 0), '=D1:E1');
+    e.setContent(A(0, 2), '=B1+10');
+    expect([...e.setContent(A(0, 0), null)]).toEqual(['0,0', '0,1']);
+    expect(e.getValue(A(0, 2))).toBe(10);
+  });
+
+  it('propagates changes through a second array and its readers', () => {
+    const e = new SheetEngine();
+    e.setContent(A(0, 0), '=SEQUENCE(1,2)');
+    e.setContent(A(0, 2), '=SEQUENCE(1,2,B1+5)');
+    e.setContent(A(0, 5), '=D1+10');
+    e.setContent(A(0, 6), '=F1+1');
+    const changes = ['0,0', '0,1', '0,2', '0,3', '0,5', '0,6'];
+    expect([...e.setContent(A(0, 0), null)]).toEqual(changes);
+    expect(e.getValue(A(0, 6))).toBe(17);
+    expect([...e.setContent(A(0, 0), '=SEQUENCE(1,2)')]).toEqual(changes);
+    expect(e.getValue(A(0, 6))).toBe(19);
+  });
+
+  it('lets another array claim a released slot and wakes its readers', () => {
+    const e = new SheetEngine();
+    e.setContent(A(0, 1), '=SEQUENCE(2,1)');
+    e.setContent(A(1, 0), '=SEQUENCE(1,2,4)');
+    e.setContent(A(1, 3), '=B2+10');
+    expect(e.getValue(A(1, 0))).toMatchObject({ type: '#SPILL!' });
+    expect([...e.setContent(A(0, 1), 9)]).toEqual(['0,1', '1,1', '1,0', '1,3']);
+    expect(e.getValue(A(1, 1))).toBe(5);
+    expect(e.getValue(A(1, 3))).toBe(15);
+    e.setContent(A(1, 1), 0);
+    expect(e.getValue(A(1, 0))).toMatchObject({ type: '#SPILL!' });
+    e.setContent(A(1, 1), null);
+    expect(e.getValue(A(1, 3))).toBe(15);
+  });
+
+  it('distinguishes a blocker that reads the anchor from a formula cycle', () => {
+    const e = new SheetEngine();
+    e.setContent(A(0, 0), '=SEQUENCE(1,2)');
+    e.setContent(A(0, 2), '=B1+10');
+    e.setContent(A(0, 1), '=A1');
+    expect(e.getValue(A(0, 0))).toMatchObject({ type: '#SPILL!' });
+    expect(e.getValue(A(0, 1))).toMatchObject({ type: '#SPILL!' });
+    e.setContent(A(0, 0), 4);
+    expect(e.getValue(A(0, 2))).toBe(14);
+    e.setContent(A(0, 0), '=SEQUENCE(1,2)');
+    e.setContent(A(0, 1), null);
+    expect(e.getValue(A(0, 2))).toBe(12);
+  });
+
+  it('withdraws live slots even if the top-left error does not change', () => {
+    const e = new SheetEngine();
+    e.setContent(A(0, 0), '=A1');
+    e.setContent(A(0, 1), 5);
+    e.setContent(A(0, 3), '=A1:B1');
+    e.setContent(A(0, 5), '=E1+10');
+    expect(e.getValue(A(0, 3))).toMatchObject({ type: '#CYCLE!' });
+    expect(e.getValue(A(0, 5))).toBe(15);
+    expect([...e.setContent(A(0, 1), '=D1')]).toEqual(['0,1', '0,4', '0,5']);
+    expect(e.getValue(A(0, 3))).toMatchObject({ type: '#CYCLE!' });
+    expect(e.getValue(A(0, 4))).toBeNull();
+    expect(e.getValue(A(0, 5))).toBe(10);
+    e.setContent(A(0, 1), 5);
+    expect(e.getValue(A(0, 5))).toBe(15);
+  });
+
+  it('refreshes independent readers when an upstream cycle withdraws a spill', () => {
+    const e = new SheetEngine();
+    e.setContent(A(0, 0), 7);
+    e.setContent(A(0, 1), 8);
+    e.setContent(A(0, 3), '=A1:B1');
+    e.setContent(A(0, 5), '=E1+10');
+    expect(e.getValue(A(0, 5))).toBe(18);
+    expect(e.setContent(A(0, 0), '=D1')).toEqual(new Set(['0,0', '0,3', '0,4', '0,5']));
+    expect(e.getValue(A(0, 3))).toMatchObject({ type: '#CYCLE!' });
+    expect(e.getValue(A(0, 4))).toBeNull();
+    expect(e.getValue(A(0, 5))).toBe(10);
+    e.setContent(A(0, 0), 7);
+    expect(e.getValue(A(0, 5))).toBe(18);
   });
 });

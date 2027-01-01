@@ -104,9 +104,45 @@ describe('UNIQUE', () => {
     expect(e.getValue(A(3, 2))).toBeNull();
   });
 
-  it('distinguishes values by type', () => {
-    const raw = new SheetEngine().evaluateFormula('=UNIQUE(SEQUENCE(2))');
-    expect(Array.isArray(raw)).toBe(true);
+  it('accepts a dynamic array and keeps the first occurrence of each row', () => {
+    expect(evalRaw('=UNIQUE(SEQUENCE(2))')).toEqual([[1], [2]]);
+    expect(evalRaw('=UNIQUE(VSTACK(SEQUENCE(2),SEQUENCE(2)))')).toEqual([[1], [2]]);
+  });
+
+  it('preserves cell boundaries when text contains control characters or type tags', () => {
+    const e = new SheetEngine();
+    const first = ['a\u0000string:b', 'c'] as const;
+    const second = ['a', 'b\u0000string:c'] as const;
+    const quoted = ['a","\n\t', '\\u0000string:c'] as const;
+    [first, second, first, quoted].forEach((row, r) => {
+      row.forEach((value, c) => e.setContent(A(r, c), value));
+    });
+    expect(e.evaluateFormula('=UNIQUE(A1:B4)')).toEqual([first, second, quoted]);
+
+    // The spilled range shrinks when a row becomes a duplicate and grows on edit.
+    e.setContent(A(0, 3), '=UNIQUE(A1:B4)');
+    expect(e.getValue(A(1, 4))).toBe(second[1]);
+    first.forEach((value, c) => e.setContent(A(1, c), value));
+    expect(e.getValue(A(1, 4))).toBe(quoted[1]);
+    expect(e.getValue(A(2, 3))).toBeNull();
+    expect(e.getValue(A(2, 4))).toBeNull();
+    second.forEach((value, c) => e.setContent(A(1, c), value));
+    expect(e.getValue(A(1, 3))).toBe(second[0]);
+    expect(e.getValue(A(1, 4))).toBe(second[1]);
+    expect(e.getValue(A(2, 4))).toBe(quoted[1]);
+  });
+
+  it('distinguishes blanks, typed scalars, errors and error text within rows', () => {
+    const e = new SheetEngine();
+    const inputs = [null, '', 0, '0', false, 'false', '=1/0', '=2/0', '#DIV/0!', '=#N/A', null];
+    inputs.forEach((value, r) => {
+      e.setContent(A(r, 0), 'same');
+      e.setContent(A(r, 1), value);
+    });
+    const expected = [
+      null, '', 0, '0', false, 'false', new FormulaError('#DIV/0!'), '#DIV/0!', new FormulaError('#N/A'),
+    ];
+    expect(e.evaluateFormula('=UNIQUE(A1:B11)')).toEqual(expected.map((value) => ['same', value]));
   });
 
   it('treats empty cells and errors as distinct unique values', () => {

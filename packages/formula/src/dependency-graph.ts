@@ -36,11 +36,18 @@ export class DependencyGraph {
         rev.add(key);
       }
     }
+    // Prune only after reconnecting: a recalculation often retains the same
+    // precedents and can reuse their reverse sets without changing key order.
+    if (old !== undefined) {
+      for (const dep of old) {
+        if (this.dependents.get(dep)?.size === 0) this.dependents.delete(dep);
+      }
+    }
   }
 
-  /** Remove all edges touching `key`. */
+  /** Remove outgoing references, keeping cells that still depend on `key`. */
   clear(key: string): void {
-    this.setPrecedents(key, []);
+    if (this.precedents.has(key)) this.setPrecedents(key, []);
   }
 
   getPrecedents(key: string): ReadonlySet<string> {
@@ -154,5 +161,74 @@ export function topoSort(
     }
   }
 
+  return { order, cyclic };
+}
+
+interface CycleFrame {
+  readonly key: string;
+  readonly index: number;
+  readonly edges: Iterator<string>;
+  readonly self: boolean;
+  low: number;
+  active: boolean;
+}
+
+/**
+ * Split Kahn's unresolved set into actual cycles and ordinary dependents.
+ * Iterative Tarjan traversal follows edges to precedents, so singleton
+ * components without a self-loop finish in dependency-first order. The
+ * caller assigns the errors before evaluating those singleton formulas.
+ */
+export function splitCycleRemainder(
+  blocked: ReadonlySet<string>,
+  precedentsOf: (key: string) => ReadonlySet<string>,
+): TopoResult {
+  const visited = new Map<string, CycleFrame>();
+  const path: CycleFrame[] = [];
+  const active: CycleFrame[] = [];
+  const order: string[] = [];
+  // Retain the original order of cycle members for spill and change tracking.
+  const cyclic = new Set(blocked);
+
+  function visit(key: string): void {
+    const refs = precedentsOf(key);
+    const index = visited.size;
+    const frame = { key, index, low: index, edges: refs.values(), self: refs.has(key), active: true };
+    visited.set(key, frame);
+    path.push(frame);
+    active.push(frame);
+  }
+
+  for (const key of blocked) {
+    if (visited.has(key)) continue;
+    visit(key);
+    while (path.length > 0) {
+      const node = path[path.length - 1]!;
+      const edge = node.edges.next();
+      if (!edge.done) {
+        if (!blocked.has(edge.value)) continue;
+        const target = visited.get(edge.value);
+        if (!target) visit(edge.value);
+        else if (target.active) node.low = Math.min(node.low, target.index);
+        continue;
+      }
+
+      path.pop();
+      const parent = path[path.length - 1];
+      if (parent) parent.low = Math.min(parent.low, node.low);
+      if (node.low !== node.index) continue;
+
+      // A component root closes the entire suffix back to itself.
+      if (active[active.length - 1] === node && !node.self) {
+        cyclic.delete(node.key);
+        order.push(node.key);
+      }
+      let member: CycleFrame;
+      do {
+        member = active.pop()!;
+        member.active = false;
+      } while (member !== node);
+    }
+  }
   return { order, cyclic };
 }

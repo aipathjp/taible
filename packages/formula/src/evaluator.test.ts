@@ -1,6 +1,8 @@
 import { describe, it, expect } from 'vitest';
 import { evalFormula } from './test-helpers.js';
-import { scalarize } from './evaluator.js';
+import { evaluate, scalarize } from './evaluator.js';
+import type { AstNode } from './ast.js';
+import { createDefaultFunctions } from './functions.js';
 import { FormulaError } from './errors.js';
 
 describe('arithmetic', () => {
@@ -113,5 +115,20 @@ describe('scalarize', () => {
   it('returns null for an empty matrix', () => {
     expect(scalarize([])).toBeNull();
     expect(scalarize([[]])).toBeNull();
+  });
+});
+
+describe('evaluation of externally supplied expressions', () => {
+  const context = { getCell: () => null, functions: createDefaultFunctions() };
+  it('rejects unrecognized operators from serialized nodes, including inherited object properties', () => {
+    const operand = { kind: 'number', value: 2 };
+    for (const op of ['?', 'constructor', 'toString']) {
+      const json = JSON.stringify({ kind: 'binary', op, left: operand, right: operand });
+      expect(evaluate(JSON.parse(json), context)).toMatchObject({ type: '#VALUE!' });
+    }
+  });
+  it('returns a value error for a missing required numeric argument even at the expected arity', () => {
+    const args = new Array<AstNode>(1);
+    expect(evaluate({ kind: 'call', name: 'ABS', args }, context)).toMatchObject({ type: '#VALUE!' });
   });
 });

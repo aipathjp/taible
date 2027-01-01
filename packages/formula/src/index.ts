@@ -41,8 +41,14 @@ export { DependencyGraph, topoSort, type TopoResult } from './dependency-graph.j
 export {
   SheetEngine,
   type SheetEngineOptions,
+  type FormulaPolicy,
+  type FormulaAccess,
   type CellContent,
   type TableDef,
 } from './engine.js';
 export { expandStructuredRefs, type TableRangeResolver } from './structured-refs.js';
 export { a1ToR1C1, r1c1ToA1, isR1C1 } from './r1c1.js';
+export {
+  calculateSnapshot, searchSnapshot, SnapshotLimitError, defaultSnapshotLimits,
+  type LiteralSnapshot, type SnapshotCalculation, type SnapshotLimits, type SnapshotSearchOptions,
+} from './snapshot.js';
