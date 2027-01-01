@@ -18,6 +18,7 @@ describe('math functions', () => {
     expect(evalFormula('SUM(A1:A3)', cells)).toBe(6);
     expect(evalFormula('SUM(A1:A3,B1:B3)', cells)).toBe(66);
     expect(evalFormula('SUM("x")')).toMatchObject({ type: '#VALUE!' });
+    expect(evalFormula('SUM(A1:A3)', { '0,0': 2, '1,0': '3', '2,0': 'text' })).toBe(2);
     expect(evalFormula('SUM("3",2)')).toBe(5); // direct numeric string is coerced
     expect(evalFormula('SUM(TRUE,2)')).toBe(3);
   });
@@ -125,6 +126,8 @@ describe('logical', () => {
     expect(evalFormula('OR(FALSE,FALSE)')).toBe(false);
     expect(evalFormula('XOR(TRUE,TRUE,TRUE)')).toBe(true);
     expect(evalFormula('XOR(TRUE,TRUE)')).toBe(false);
+    expect(evalFormula('XOR(FALSE,TRUE,FALSE)')).toBe(true);
+    expect(evalFormula('XOR(FALSE)')).toBe(false);
     expect(evalFormula('NOT(FALSE)')).toBe(true);
   });
   it('logical arity and error handling', () => {

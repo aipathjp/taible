@@ -1,11 +1,11 @@
 {
   "name": "@ai-path/tb-io",
-  "version": "0.3.0",
+  "version": "1.0.0",
   "description": "Import/export for Taible: CSV/TSV parsing & serialization, clipboard (TSV + HTML) interop, and dependency-free XLSX (OOXML) export.",
-  "license": "MIT",
+  "license": "GPL-3.0-only",
   "type": "module",
   "sideEffects": false,
-  "files": ["dist"],
+  "files": ["dist", "source", "LICENSE", "LICENSES", "NOTICE", "BUILD.md"],
   "main": "./dist/index.cjs",
   "module": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -18,18 +18,21 @@
   },
   "scripts": {
     "build": "tsup",
+    "prepack": "pnpm run build && node ../../scripts/stage-package.mjs",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
     "@ai-path/tb-core": "workspace:*"
   },
   "publishConfig": {
+    "directory": "dist/package",
+    "linkDirectory": false,
     "access": "public",
     "provenance": true
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/aipathjp/taible.git",
+    "url": "git+https://github.com/aipathjp/taible.git",
     "directory": "packages/io"
   },
   "homepage": "https://github.com/aipathjp/taible#readme",

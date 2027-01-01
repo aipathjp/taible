@@ -45,7 +45,7 @@ describe('autoColumnWidth', () => {
 
   it('adds padding to the widest measured width', () => {
     // widest "hello" = 35px, + padding 8 = 43
-    expect(autoColumnWidth(['hi', 'hello'], 'x', measure, { padding: 8 })).toBe(43);
+    expect(autoColumnWidth(['hi', 'hello', 'bye'], 'x', measure, { padding: 8 })).toBe(43);
   });
 
   it('clamps up to the minimum', () => {

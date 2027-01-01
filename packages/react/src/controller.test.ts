@@ -369,6 +369,25 @@ describe('cellcommit events', () => {
     expect((events[0] as { changes: unknown[] }).changes).toHaveLength(2);
   });
 
+  it('reports the original physical coordinates when deleting a sorted and moved cell', () => {
+    const c = new GridController({ rowCount: 2, colCount: 2 });
+    c.setData([[2, 'keep'], [1, 'clear']]);
+    c.toggleSort(0);
+    c.moveColumn(1, 0);
+    c.selection.setActive({ row: 0, col: 0 });
+    const listener = vi.fn();
+    c.on('cellcommit', listener);
+    c.deleteSelection();
+    expect(listener).toHaveBeenCalledExactlyOnceWith({
+      source: 'delete',
+      changes: [{ row: 0, col: 0, physicalRow: 1, physicalCol: 1, prev: 'clear', next: '' }],
+    });
+    expect(c.getEditText(0, 0)).toBe('');
+    expect(c.getEditText(1, 0)).toBe('keep');
+    c.undoLast();
+    expect(c.getEditText(0, 0)).toBe('clear');
+  });
+
   it('does not emit paste or delete events when no cell changes', () => {
     const c = make();
     const listener = vi.fn();
@@ -1124,6 +1143,15 @@ describe('Phase B — column ops, facets, aggregation, replace', () => {
     expect(c.getDisplay(0, 0)).toBe('cat');
   });
 
+  it('does not replace a match found only in the displayed formula result', () => {
+    const c = make();
+    c.setData([['=20+22']]);
+    expect(c.getDisplay(0, 0)).toBe('42');
+    expect(c.replaceAll('42', '0')).toBe(0);
+    expect(c.getEditText(0, 0)).toBe('=20+22');
+    expect(c.undo.canUndo()).toBe(false);
+  });
+
   it('replaceAll honors wholeCell and returns 0 for empty query / no match', () => {
     const c = make();
     c.setCellText(0, 0, 'cat');
@@ -1215,6 +1243,13 @@ describe('Phase C-2 — visual conditional formatting', () => {
     seed(c);
     c.setDataBar(0, '#39f');
     expect(c.getCellVisual(1, 0)).toEqual({ bar: { ratio: 0.5, color: '#39f' } });
+  });
+
+  it('keeps the data bar scale when the largest value appears first', () => {
+    const c = make();
+    c.setData([[20], [5], [0]]);
+    c.setDataBar(0, '#39f');
+    expect(c.getCellVisual(1, 0)?.bar?.ratio).toBe(0.25);
   });
 
   it('icon set picks a level by bucket', () => {
@@ -2364,6 +2399,34 @@ describe('GridController row insert/remove', () => {
     expect(c.rowSizes.getSize(1)).toBe(55);
     expect(c.isDetailExpanded(1)).toBe(true);
     expect(c.merges.list()).toEqual([{ row: 1, col: 0, rowspan: 1, colspan: 2 }]);
+  });
+
+  it('isolates metadata above and below a removed row through undo and redo', () => {
+    const c = makeSeeded();
+    for (const row of [0, 1, 2]) {
+      c.setComment(row, 0, 'row ' + row);
+      c.setCellReadOnly(row, row, true);
+      c.setCellSparkline(row, row, [1, 2]);
+      c.resizeRow(row, 30 + row);
+    }
+    const expectRow = (row: number, original: number) => {
+      expect(c.getComment(row, 0)).toBe('row ' + original);
+      expect(c.getRowHeight(row)).toBe(30 + original);
+      for (const col of [0, 1, 2]) {
+        expect(c.isCellEditable(row, col)).toBe(col !== original);
+        expect(c.getCellSparkline(row, col, 20, 10) !== null).toBe(col === original);
+      }
+    };
+    c.removeRow(1);
+    expectRow(0, 0);
+    expectRow(1, 2);
+    c.undoLast();
+    expectRow(0, 0);
+    expectRow(1, 1);
+    expectRow(2, 2);
+    c.redoLast();
+    expectRow(0, 0);
+    expectRow(1, 2);
   });
 
   it('shifts row-keyed metadata with an insert and keeps earlier rows in place', () => {

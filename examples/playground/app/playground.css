@@ -1,0 +1,45 @@
+.pg-nav {
+  position: sticky; top: 0; z-index: 100; display: flex; align-items: center;
+  padding-inline: clamp(10px, 2vw, 28px) 0; background: #fff;
+  border-bottom: 1px solid #d9e3e6;
+}
+.pg-nav a, .pg-showcase a { color: inherit; text-decoration: none }
+.pg-nav a { display: flex; flex: none; align-items: center; min-height: 44px }
+.pg-nav .pg-home { color: #104b4f; gap: 7px; letter-spacing: -.5px; font-size: 18px; font-weight: 750; padding-right: 14px }
+.pg-links {
+  display: flex; min-width: 0; overflow-x: auto; scrollbar-width: thin; overscroll-behavior-inline: contain;
+  border-left: 1px solid #d9e3e6; white-space: nowrap; font-size: 13px;
+}
+.pg-links a { padding: 0 12px; font-weight: 540 }
+.pg-links a:hover, .pg-features a:hover { color: #074d50; background: #eef8f5 }
+.pg-nav a:focus-visible, .pg-showcase a:focus-visible { outline: 3px solid #006d70; outline-offset: -3px }
+.pg-showcase {
+  max-width: 1160px; margin: auto; padding: clamp(20px, 4vw, 56px) clamp(14px, 4vw, 48px);
+  line-height: 1.55; color: #172d38; overflow-wrap: anywhere;
+}
+.pg-showcase h1 { font-size: clamp(22px, 4vw, 38px); line-height: 1.25; margin: 0; letter-spacing: -.035em }
+.pg-showcase h2 { font-size: 20px; margin: 34px 0 12px }
+.pg-showcase p { font-size: 15px; color: #49606b; margin: 12px 0 26px }
+.pg-showcase a { display: block }
+.pg-showcase strong, .pg-showcase span { display: block }
+.pg-showcase span { color: #415b66; font-size: 14px; margin-top: 5px }
+.pg-examples { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px }
+.pg-examples a { padding: 20px; border-radius: 12px; color: #0c5556; background: #e7f4f0 }
+.pg-examples a:nth-child(even) { color: #144d79; background: #eaf3fa }
+.pg-examples a:hover strong { text-decoration: underline; text-underline-offset: 4px }
+.pg-examples strong { margin-top: 12px; font-size: 18px }
+.pg-examples strong::after { content: '→'; float: right }
+.pg-features { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 300px), 1fr)); column-gap: 24px }
+.pg-features a { padding: 15px 6px; border-top: 1px solid #d9e3e6 }
+@media (max-width: 980px) {
+  .pg-examples { grid-template-columns: repeat(2, minmax(0, 1fr)) }
+}
+@media (max-width: 520px) {
+  .pg-examples { grid-template-columns: 1fr; gap: 8px }
+  .pg-examples a { padding: 14px }
+  .pg-examples strong { margin-top: 0; font-size: 16px }
+  .pg-examples svg { width: 20px; float: left; margin-right: 8px }
+  .pg-examples span { font-size: 13px }
+}
+@media (max-height: 480px) { .pg-nav { position: static } }
+@media print { .pg-nav { display: none } }

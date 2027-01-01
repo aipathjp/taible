@@ -119,6 +119,7 @@ describe('convergence', () => {
     const doc = new TableDocument('a');
     doc.setLocal('x', 1);
     doc.setLocal('x', null);
+    expect(doc.snapshot()).toEqual({});
     const ops = doc.exportOps();
     expect(ops).toHaveLength(1);
     expect(ops[0]).toMatchObject({ key: 'x', value: null });

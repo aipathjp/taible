@@ -364,6 +364,9 @@ describe('LatticaGrid interaction', () => {
     const grid = screen.getByTestId('lattica-grid');
     fireEvent.mouseDown(grid, { clientX: 60, clientY: 40 });
     fireEvent.mouseMove(grid, { clientX: 260, clientY: 120 });
+    const lastCell = c.selection.getState().active;
+    fireEvent.mouseMove(grid, { clientX: 260, clientY: 10 }); // column header
+    expect(c.selection.getState().active).toEqual(lastCell);
     fireEvent.mouseUp(grid);
     const range = c.selection.getState().ranges[0]!;
     expect(range.end.row).toBeGreaterThan(range.start.row);
@@ -650,6 +653,23 @@ describe('LatticaGrid editing', () => {
       // A full IME conversion lands at once; the whole string must reach the draft.
       fireEvent.compositionEnd(surface, { target: { value: 'さくらい' } });
       expect(c.getEdit()?.draft).toBe('さくらい');
+    });
+
+    it('ignores cancelled composition and starts editing on the next direct input', () => {
+      const c = new GridController({ rowCount: 2, colCount: 2 });
+      c.setCellText(0, 0, 'original');
+      render(<LatticaGrid controller={c} width={400} height={200} imeSafeInput />);
+      const surface = screen.getByTestId<HTMLTextAreaElement>('lattica-ime-surface');
+      fireEvent.compositionStart(surface);
+      surface.value = '仮';
+      fireEvent.input(surface, { target: { value: '' }, inputType: 'deleteCompositionText' });
+      fireEvent.compositionEnd(surface, { data: '' });
+      expect(c.getEdit()).toBeNull();
+      expect(c.getEditText(0, 0)).toBe('original');
+      fireEvent.input(surface, { target: { value: '新' }, inputType: 'insertText' });
+      expect(c.getEdit()?.draft).toBe('新');
+      fireEvent.keyDown(screen.getByTestId('lattica-editor'), { key: 'Enter' });
+      expect(c.getEditText(0, 0)).toBe('新');
     });
 
     it('disappears while an edit session is open (the real editor takes over)', () => {
@@ -1120,8 +1140,10 @@ describe('LatticaGrid fill handle', () => {
     c.setCellText(0, 0, '1');
     renderGrid(c);
     const nub = screen.getByTestId('lattica-fill-handle');
-    fireEvent.mouseDown(nub); // start fill but never move
-    fireEvent.mouseUp(screen.getByTestId('lattica-grid'));
+    fireEvent.mouseDown(nub);
+    const grid = screen.getByTestId('lattica-grid');
+    fireEvent.mouseMove(grid, { clientX: 10, clientY: 130 }); // row header is not a fill target
+    fireEvent.mouseUp(grid);
     expect(c.getDisplay(1, 0)).toBe('');
   });
 
@@ -1246,6 +1268,8 @@ describe('LatticaGrid rich editors (Phase A)', () => {
     fireEvent.doubleClick(screen.getByTestId('lattica-grid'));
     const input = screen.getByTestId('lattica-editor-autocomplete') as HTMLInputElement;
     expect(input.getAttribute('list')).toBe('lattica-editor-options');
+    expect(fireEvent.keyDown(input, { key: 'ArrowDown' })).toBe(true);
+    expect(c.getActiveCell()).toEqual({ row: 0, col: 0 });
     const datalist = screen.getByTestId('lattica-editor-datalist');
     expect(datalist.querySelectorAll('option').length).toBe(2);
     // During IME composition, keydown is ignored (no commit).

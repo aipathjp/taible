@@ -1,16 +1,72 @@
 # Taible
 
-> High-performance, framework-agnostic **data grid & spreadsheet engine** for React / Next.js.
-> Clean-room, **zero copyleft**, fully owned IP — MIT licensed.
+Taible is a React data grid with a headless spreadsheet engine. Use it for
+editable records, grouped reports, formula sheets or a window onto a large
+server-side result. Cells are drawn on canvas. Headers, editors, controls
+and printable tables use the DOM.
 
-Taible is an independent alternative to Handsontable / AG Grid built from the
-ground up: a **canvas-rendered** body for large-scale scrolling, a **clean-room
-Excel-compatible formula engine**, a **table CRDT** for realtime collaboration,
-**XLSX/CSV** interop, and **multi-level grouping headers** — with no dependency
-on any GPL/commercial grid or formula library.
+**Moving to 1.0?** The public license is [GPL-3.0-only](LICENSE) for this
+version. The `@ai-path/tb-*` package names and `LatticaGrid` remain available.
+Clipboard operations now use displayed values by default. Review the
+[migration guide](docs/USAGE.md#upgrading-from-0x) before upgrading.
 
-> The architecture decisions are grounded in a verified technical study; see
-> [`docs/RESEARCH.md`](docs/RESEARCH.md) and [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
+## Quick start
+
+In an application with React and React DOM 18 or newer, install the packages
+you import directly. Keep the Taible packages on the same release.
+
+```sh
+pnpm add @ai-path/tb-react@1 @ai-path/tb-core@1
+```
+
+```tsx
+'use client';
+import type { ColumnNode } from '@ai-path/tb-core';
+import { LatticaGrid, useGridController } from '@ai-path/tb-react';
+
+const columns: ColumnNode[] = [
+  { field: 'code', headerName: 'Code', type: 'text', preserveText: true },
+  { headerName: 'Order', children: [
+    { field: 'due', headerName: 'Due', type: 'date' },
+    { field: 'amount', headerName: 'Amount', type: 'number', format: '#,##0' },
+  ] },
+];
+const rows = [
+  { code: '007', due: '2027-02-03', amount: 1250 },
+  { code: '012', due: '2027-01-14', amount: 840 },
+];
+
+export default function Orders() {
+  const controller = useGridController({ rowCount: 0, colCount: 0, formulaPolicy: 'literal' });
+  return <LatticaGrid controller={controller} rows={rows} columns={columns}
+    width={680} bodyScroll={{ maxVisibleRows: 8 }}
+    columnSizing={{ rules: { code: 'code', due: 'date', amount: 'amount' } }} />;
+}
+```
+
+Open a column menu with its triangle or **Alt + Down**. Select dates by year,
+month or day, combine two conditions, or set several sort priorities. Copy a
+formatted amount into a spreadsheet with **Ctrl+C** or **⌘C**. The code
+column preserves leading zeros in Taible.
+
+Use stable references for `rows` and `columns`. A replacement `rows` array
+reloads the controller and clears undo history. Persist approved edits in the
+host application and check permissions again at the write boundary.
+
+## Choose a component
+
+| Need | Start with |
+| --- | --- |
+| One editable table with frozen headings and summaries | `LatticaGrid` or its alias `TaibleGrid` |
+| Selection by persistent record ID and an action rail | `TaibleTable` with `rowControls` |
+| Titled panels with independent selections and filters | `TaibleGroup` with `wrap`, `joined`, `stack` or `tabs` |
+| A design picker and saved presentation settings | `TaibleDesignPanel`, `serializeDesign` and `deserializeDesign` |
+| A read-only view over server-side blocks | `TaibleAsyncGrid` and `AsyncRowModel` |
+| A reviewable proposal or drill-down report | `previewTableProposal` and `analyzeTable` |
+
+[Usage and migration](docs/USAGE.md) includes examples for all eight packages.
+See [AGENTS.md](AGENTS.md) for integration conventions and [the change
+history](docs/PROGRESS.md) for release notes.
 
 ## Packages
 
@@ -18,107 +74,48 @@ on any GPL/commercial grid or formula library.
 |---------|-------------|--------------|
 | [`@ai-path/tb-core`](packages/core) | Framework-agnostic engine: A1 coords, virtualization math, sparse data store, selection, command/undo, multi-level header flattening, typed emitter | **none** |
 | [`@ai-path/tb-formula`](packages/formula) | Clean-room Excel-compatible formula engine: lexer → Pratt parser → evaluator + incremental dependency graph (`#CYCLE!` detection), 150 functions, dynamic-array spill, LAMBDA, structured references | core |
-| [`@ai-path/tb-react`](packages/react) | React bindings: canvas-rendered virtualized grid, DOM editing overlay (IME-aware), multi-level grouping headers, `GridController` | core, formula |
+| [`@ai-path/tb-data`](packages/data) | Index mapping, sort and filter models, nested rows and lazy block loading | core |
+| [`@ai-path/tb-react`](packages/react) | `LatticaGrid`, `TaibleTable`, IME-aware editing, grouping headers and `GridController` | core, data, formula and React peers |
 | [`@ai-path/tb-io`](packages/io) | CSV/TSV (RFC 4180), clipboard (TSV + HTML), dependency-free XLSX export (stored-ZIP + CRC-32) | core |
 | [`@ai-path/tb-collab`](packages/collab) | Realtime: LWW table CRDT, fractional indexing for stable row/col order, presence, transport abstraction | core |
+| [`@ai-path/tb-ai`](packages/ai) | Provider-independent helpers for formulas, table operations and analysis | core, data, formula |
+| [`@ai-path/tb-mcp`](packages/mcp) | Grid tool registry and dispatcher | formula |
 
-## Why
+## Run the examples
 
-- **Scales** — the cell body is painted on a single `<canvas>`, bypassing React
-  reconciliation, so hundreds of thousands of cells scroll smoothly (DOM-virtualized
-  grids stall once they create/destroy hundreds of DOM nodes per frame).
-- **No license traps** — Handsontable and HyperFormula are GPL/commercial; AG Grid
-  Enterprise is paid. Taible is MIT and self-contained.
-- **Real spreadsheet semantics** — dependency graph, topological recalculation,
-  minimal re-evaluation, circular-reference detection, Excel error propagation.
-- **Collaboration-ready** — a tombstone-free LWW CRDT converges deterministically;
-  fractional indexing keeps row/column order stable across concurrent inserts.
-
-> **Using an AI coding agent?** Read [`AGENTS.md`](AGENTS.md) — a task-oriented,
-> copy-paste guide (APIs, recipes, conventions, gotchas) written for Claude Code,
-> Cursor, and similar tools. Live demo of every feature: **https://lattica-demo.vercel.app**.
-
-## Quick start
-
-```bash
-pnpm add @ai-path/tb-react @ai-path/tb-core @ai-path/tb-formula
+```sh
+pnpm install --frozen-lockfile
+pnpm run build
+node examples/playground/verify-consumption.mjs
+pnpm --filter ./examples/playground dev
 ```
 
-```tsx
-'use client';
-import { LatticaGrid, useGridController } from '@ai-path/tb-react';
+Open the local playground at `http://localhost:4310`. Try `/operations` for
+grouped headings and row controls, `/reports` for linked and printable tables,
+`/entry` for detailed paste review, `/insights` for analysis and `/async` for
+block loading. The development server enables `/records` for save, conflict
+and recovery workflows and `/review` for approval, budget and permission
+checks. Production builds show read-only versions of these two examples.
+The [build guide](BUILD.md) covers archive integrity and compatibility checks.
 
-export default function Sheet() {
-  const controller = useGridController({ rowCount: 1000, colCount: 50 });
-  // Seed a couple of cells + a formula.
-  controller.setCellText(0, 0, '10');
-  controller.setCellText(1, 0, '20');
-  controller.setCellText(2, 0, '=SUM(A1:A2)'); // => 30
-  return <LatticaGrid controller={controller} width={800} height={500} />;
-}
-```
-
-### Multi-level grouping headers
-
-```tsx
-const columns = [
-  { headerName: 'ID', field: 'id' },
-  {
-    headerName: 'Name',
-    children: [{ headerName: 'First' }, { headerName: 'Last' }],
-  },
-  {
-    headerName: 'Metrics',
-    collapsible: true,
-    children: [
-      { headerName: 'Total' },
-      { headerName: 'Detail', showWhen: 'open' }, // hidden when the group collapses
-    ],
-  },
-];
-<LatticaGrid controller={controller} columns={columns} />;
-```
-
-### Headless usage (no React)
-
-```ts
-import { SheetEngine } from '@ai-path/tb-formula';
-const sheet = new SheetEngine();
-sheet.setContent({ row: 0, col: 0 }, 5);
-sheet.setContent({ row: 0, col: 1 }, '=A1*2');
-sheet.getValue({ row: 0, col: 1 }); // 10
-```
-
-### Export & clipboard
-
-```ts
-import { matrixToXlsx, serializeTsv, parseClipboard } from '@ai-path/tb-io';
-const bytes = matrixToXlsx([['Name', 'Score'], ['Ann', 92]]); // valid .xlsx
-```
-
-### Realtime collaboration
-
-```ts
-import { CollabSession, InMemoryNetwork } from '@ai-path/tb-collab';
-const net = new InMemoryNetwork(); // swap for a Supabase Realtime transport
-const a = new CollabSession('a', net.connect());
-const b = new CollabSession('b', net.connect());
-a.setCell('r1', 'hello');
-b.doc.get('r1'); // 'hello'
-```
-
-## Development
-
-```bash
-pnpm install
-pnpm test            # vitest, 100% coverage thresholds enforced (lines/branches/functions/statements)
-pnpm coverage
-pnpm build           # tsup → ESM + CJS + d.ts for every package
-pnpm typecheck
-pnpm lint
-```
+Run `pnpm exec vitest run --coverage`, `pnpm run lint`, `pnpm run typecheck`
+and `pnpm run docs:build` before submitting changes. The library's coverage
+thresholds apply to the package sources selected in `vitest.config.ts`.
+Browser tests, examples, documentation and packaging checks run separately.
 
 ## License
 
-MIT © AI-Path, Inc. ([aipathjp](https://github.com/aipathjp)). Clean-room
-implementation; no third-party grid/formula source was referenced.
+Taible 1.0.0 is offered under the [GNU General Public License, version 3 only](LICENSE)
+(`GPL-3.0-only`). Without an independent written agreement, this is the only
+license offered for the release as a whole.
+
+AI-Path, Inc. may expressly license a specific recipient in writing to
+distribute covered software without providing source code. Such a license
+extends only to the works, uses and recipients it names and the rights
+AI-Path, Inc. can grant. This README and the public distribution grant no
+such permission. Third-party rights and obligations remain in effect.
+
+The [notice](NOTICE) explains the [original MIT terms](LICENSES/legacy-MIT.txt)
+for earlier versions and portions released under them. Those terms do not
+extend to new code in 1.0.0. See [BUILD.md](BUILD.md) for instructions on
+rebuilding from a checkout or the source included in an npm archive.

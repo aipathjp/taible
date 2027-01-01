@@ -2257,8 +2257,8 @@ export class GridController {
           const prev = this.getPhysicalEditText(p.row, p.col);
           if (prev !== '') {
             this.undo.execute(this.setContentCommand(p, ''));
-            const change = this.cellChange(addr.row, addr.col, prev, this.getPhysicalEditText(p.row, p.col));
-            if (change !== null) changes.push(change);
+            // A non-empty cell was just cleared at this physical address.
+            changes.push({ row: addr.row, col: addr.col, physicalRow: p.row, physicalCol: p.col, prev, next: '' });
           }
         });
       }

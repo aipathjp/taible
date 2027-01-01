@@ -694,7 +694,6 @@ const LatticaGridImpl = forwardRef<LatticaGridHandle, LatticaGridProps>(function
         el.setSelectionRange(len, len);
       }
     }
-  // eslint-disable-next-line react-hooks/exhaustive-deps -- edit は毎打鍵で新オブジェクトになるため session key で依存する
   }, [editSessionKey, editSelection]);
 
   useEffect(() => {

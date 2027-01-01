@@ -1,0 +1,34 @@
+Taible
+Copyright (c) 2026–2027 AI-Path, Inc. (aipathjp)
+https://github.com/aipathjp/taible
+
+Public license
+
+Taible 1.0.0 incorporates changes made on 2027-01-01 to earlier versions.
+This release as a whole is available under the GNU General Public License,
+version 3 only (GPL-3.0-only). The complete license is in LICENSE. The software
+is provided without warranty to the extent permitted by law.
+
+Separate written licenses
+
+AI-Path, Inc. may expressly grant a specific recipient a separate written
+license permitting distribution without an obligation to provide source code.
+Such permission covers only the recipients, works and uses stated in that
+agreement, and only rights AI-Path, Inc. can license.
+
+This notice and the public distribution grant no separate permission. Without
+such an agreement, the GPL is the only license offered for this release as a
+whole. A separate license does not restrict the rights granted under the GPL
+or waive any third-party rights or obligations.
+
+Earlier material
+
+LICENSES/legacy-MIT.txt preserves the copyright and permission notice for
+earlier releases and portions originally distributed under the MIT License.
+Those terms continue to apply to that earlier material. They do not cover
+new code in Taible 1.0.0 or the combined release as a whole.
+
+Source
+
+Each published package includes its TypeScript source and the source of its
+required Taible packages under source/. See BUILD.md for rebuild instructions.

@@ -1,9 +1,9 @@
 # Taible — アーキテクチャ設計書
 
 > 高性能・フレームワーク非依存コア + React/Next.js 専用バインディングのデータグリッド／スプレッドシートエンジン。
-> 完全自社 IP・コピーレフト非依存（MIT）。クリーンルーム実装。
+> クリーンルーム実装。1.0.0 以降の公開版は GPL-3.0-only。
 
-本設計は `deep-research` による技術調査（検証済み主張 23 件 / 反証 2 件）に基づく。出典は `docs/RESEARCH.md` を参照。
+導入方法と実装例は [使い方](./USAGE.md)、描画性能の計測手順は [パフォーマンス](./PERFORMANCE.md) を参照。
 
 ---
 
@@ -13,7 +13,7 @@
 2. **重いロジックは純粋関数／純粋クラスに寄せる**（座標・仮想化・選択・コマンド・数式）。→ DOM/Canvas を持ち込まずに単体テストで **100%** を達成する（ライブラリとして他プロジェクトで利用するため 100% を基準とする。到達不能な防御コードのみ `/* v8 ignore */` で明示除外）。
 3. **描画はハイブリッド**：セルは Canvas、編集・ヘッダー・ARIA ミラーは DOM。
 4. **クリーンルーム**：Handsontable / AG Grid / HyperFormula のソースは参照せず、公開仕様・関数仕様のみから独立実装する（§7）。
-5. **コピーレフト依存ゼロ**：GPL の HyperFormula は不採用。ランタイム依存は原則ゼロ、devDependencies のみ。
+5. **外部依存を最小化**。コアは外部ライブラリなしで動作し、数式エンジンは独自に実装する。
 
 ---
 
@@ -44,7 +44,7 @@
 
 ### 決定: 自前 lexer → Pratt parser → AST → evaluator + 依存 DAG（クリーンルーム）
 
-HyperFormula は参照アーキだが GPLv3 で採用不可。MIT の fast-formula-parser を「関数カバレッジの目安(280)」「Chevrotain LL(1) の段構成」としてのみ参照（コード非参照）。
+HyperFormula のコードは使用しない。MIT の fast-formula-parser を「関数カバレッジの目安(280)」「Chevrotain LL(1) の段構成」としてのみ参照（コード非参照）。
 
 - **Lexer**：数値 / 文字列 / 真偽 / セル参照(A1, $A$1) / 範囲(A1:B2) / 関数名 / 演算子 / 区切りをトークン化。
 - **Parser**：**Pratt（演算子優先順位）パーサ**。Chevrotain のような外部依存を持たず自前実装。
@@ -109,7 +109,7 @@ ColumnDef      = { field, headerName, width?, ... }
 
 ## 7. ライセンス・知財・クリーンルーム（調査根拠: claim 4,6 + Google v. Oracle）
 
-- **本ライブラリ**：MIT。著作権表記 = AI-Path, Inc.。
+- **本ライブラリ**の 1.0.0 以降の公開版には GPL-3.0-only を適用する。旧版の適用範囲と個別の書面許諾については [NOTICE](https://github.com/aipathjp/taible/blob/main/NOTICE) を参照。
 - **不採用**：HyperFormula（GPLv3）。ソース参照も禁止。
 - **クリーンルーム手順**：
   1. 機能は公開ドキュメント・公開仕様（OOXML, ARIA grid, Excel 関数仕様）からのみ実装。

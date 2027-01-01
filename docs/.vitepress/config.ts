@@ -1,40 +1,36 @@
 import { defineConfig } from 'vitepress';
 
-/**
- * VitePress site config for Taible's documentation.
- *
- * srcDir defaults to `docs/`, so the existing top-level docs (USAGE, PERFORMANCE,
- * ARCHITECTURE, WORKPLAN, PROGRESS, RESEARCH) resolve directly. The eight package
- * READMEs live outside `docs/` (under `packages/*/README.md`), so they are surfaced
- * through thin wrapper pages in `docs/packages/` that summarize and link to each
- * source README — VitePress only resolves links to files inside srcDir, so the
- * wrappers keep the sidebar self-contained while pointing at the canonical source.
- */
+const guidePages = ['index.md', 'USAGE.md', 'ARCHITECTURE.md', 'PERFORMANCE.md'];
+const packageNames = ['core', 'formula', 'react', 'io', 'data', 'collab', 'ai', 'mcp'];
+const packagePages = packageNames.map(name => name + '.md');
+const pages = new Set([...guidePages, ...packagePages.map(page => 'packages/' + page)]);
+const packages = {
+  text: 'Packages',
+  items: packageNames.map(name => ({ text: '@ai-path/tb-' + name, link: '/packages/' + name })),
+};
+
 export default defineConfig({
   title: 'Taible',
-  description:
-    'High-performance, framework-agnostic data grid & spreadsheet engine for React / Next.js — clean-room, zero-copyleft, MIT.',
+  description: 'A data grid and spreadsheet engine for React and Next.js, released under GPL-3.0-only.',
   lastUpdated: true,
-  ignoreDeadLinks: true,
+  // Only explicitly listed guides and package pages belong to the site.
+  // Exclude other paths at discovery time, including nested directories.
+  srcExclude: [
+    `!(${guidePages.join('|')}|packages)`,
+    `packages/!(${packagePages.join('|')})`,
+    '*/*/*',
+  ],
+  vite: { publicDir: false },
+  transformPageData(page) {
+    if (!pages.has(page.relativePath)) throw new Error('Unlisted documentation page');
+  },
   themeConfig: {
     nav: [
       { text: 'Home', link: '/' },
       { text: 'Usage', link: '/USAGE' },
       { text: 'Architecture', link: '/ARCHITECTURE' },
       { text: 'Performance', link: '/PERFORMANCE' },
-      {
-        text: 'Packages',
-        items: [
-          { text: '@ai-path/tb-core', link: '/packages/core' },
-          { text: '@ai-path/tb-formula', link: '/packages/formula' },
-          { text: '@ai-path/tb-react', link: '/packages/react' },
-          { text: '@ai-path/tb-io', link: '/packages/io' },
-          { text: '@ai-path/tb-data', link: '/packages/data' },
-          { text: '@ai-path/tb-collab', link: '/packages/collab' },
-          { text: '@ai-path/tb-ai', link: '/packages/ai' },
-          { text: '@ai-path/tb-mcp', link: '/packages/mcp' },
-        ],
-      },
+      packages,
     ],
     sidebar: [
       {
@@ -42,30 +38,11 @@ export default defineConfig({
         items: [
           { text: 'Overview', link: '/' },
           { text: 'Usage', link: '/USAGE' },
+          { text: 'Architecture', link: '/ARCHITECTURE' },
           { text: 'Performance', link: '/PERFORMANCE' },
         ],
       },
-      {
-        text: 'Internals',
-        items: [
-          { text: 'Architecture', link: '/ARCHITECTURE' },
-          { text: 'Research', link: '/RESEARCH' },
-          { text: 'Progress', link: '/PROGRESS' },
-        ],
-      },
-      {
-        text: 'Packages',
-        items: [
-          { text: '@ai-path/tb-core', link: '/packages/core' },
-          { text: '@ai-path/tb-formula', link: '/packages/formula' },
-          { text: '@ai-path/tb-react', link: '/packages/react' },
-          { text: '@ai-path/tb-io', link: '/packages/io' },
-          { text: '@ai-path/tb-data', link: '/packages/data' },
-          { text: '@ai-path/tb-collab', link: '/packages/collab' },
-          { text: '@ai-path/tb-ai', link: '/packages/ai' },
-          { text: '@ai-path/tb-mcp', link: '/packages/mcp' },
-        ],
-      },
+      packages,
     ],
     socialLinks: [{ icon: 'github', link: 'https://github.com/aipathjp/taible' }],
   },

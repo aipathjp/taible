@@ -102,6 +102,7 @@ describe('date functions', () => {
     // M branch where end day < start day decrements.
     const e4 = evalFormula('DATE(2020,3,10)') as number;
     expect(evalFormula(`DATEDIF(${start},${e4},"M")`)).toBe(1);
+    expect(evalFormula('DATEDIF(DATE(2020,1,15),DATE(2020,3,15),"M")')).toBe(2);
     // Arity, propagation, guards, bad unit.
     expect(evalFormula('DATEDIF(1,2)')).toMatchObject({ type: '#VALUE!' });
     expect(evalFormula('DATEDIF("x",2,"D")')).toMatchObject({ type: '#VALUE!' });
