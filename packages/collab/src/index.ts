@@ -21,4 +21,8 @@ export {
 export {
   CollabSession,
   type CollabSessionOptions,
+  type CollabRequest,
+  type DocumentView,
+  type PresenceView,
 } from './session.js';
+export { CollabRelay, type RelayConnection, type RelayGrant, type RelayPolicy } from './relay.js';
