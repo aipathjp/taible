@@ -7,7 +7,10 @@ import { ToolDispatcher } from './dispatcher.js';
 
 function makeDispatcher(): { engine: SheetEngine; dispatcher: ToolDispatcher } {
   const engine = new SheetEngine();
-  return { engine, dispatcher: new ToolDispatcher(createGridTools(engine)) };
+  const tools = createGridTools(engine, {
+    allow: ['get_cell', 'set_cell', 'get_range', 'evaluate', 'define_name'], formulas: 'full-engine',
+  });
+  return { engine, dispatcher: new ToolDispatcher(tools) };
 }
 
 describe('ToolDispatcher.list / has', () => {
@@ -97,11 +100,11 @@ describe('ToolDispatcher.call', () => {
     const { dispatcher } = makeDispatcher();
     expect(dispatcher.call('does_not_exist', {})).toEqual({
       ok: false,
-      error: 'unknown tool: does_not_exist',
+      error: 'unknown tool',
     });
   });
 
-  it('stringifies a non-Error throw', () => {
+  it('redacts a non-Error throw', () => {
     const dispatcher = new ToolDispatcher([
       {
         name: 'boom',
@@ -114,7 +117,7 @@ describe('ToolDispatcher.call', () => {
     ]);
     expect(dispatcher.call('boom', {})).toEqual({
       ok: false,
-      error: 'plain string failure',
+      error: 'tool failed',
     });
   });
 });

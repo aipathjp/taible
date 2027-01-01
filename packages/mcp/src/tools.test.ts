@@ -5,7 +5,9 @@ import { SheetEngine } from '@ai-path/tb-formula';
 import { createGridTools, formatValue, type GridTool } from './tools.js';
 
 function toolMap(engine: SheetEngine): Map<string, GridTool> {
-  return new Map(createGridTools(engine).map((t) => [t.name, t]));
+  return new Map(createGridTools(engine, {
+    allow: ['get_cell', 'set_cell', 'get_range', 'evaluate', 'define_name'], formulas: 'full-engine',
+  }).map((t) => [t.name, t]));
 }
 
 describe('formatValue', () => {
@@ -26,7 +28,7 @@ describe('formatValue', () => {
 
 describe('createGridTools', () => {
   it('exposes the expected tool names and metadata', () => {
-    const tools = createGridTools(new SheetEngine());
+    const tools = [...toolMap(new SheetEngine()).values()];
     expect(tools.map((t) => t.name)).toEqual([
       'get_cell',
       'set_cell',

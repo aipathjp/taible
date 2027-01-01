@@ -3,7 +3,11 @@
 export {
   createGridTools,
   formatValue,
-  MAX_RANGE_CELLS,
   type GridTool,
 } from './tools.js';
+export {
+  MAX_RANGE_CELLS, MAX_TEXT_LENGTH, MAX_OUTPUT_LENGTH,
+  type GridToolBounds, type GridToolName, type GridToolPolicy, type GridToolRequest,
+} from './policy.js';
 export { ToolDispatcher, type ToolCallResult } from './dispatcher.js';
+export { GridToolSession, type GridToolGrant, type GridToolSessionOptions } from './session.js';

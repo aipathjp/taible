@@ -1,26 +1,10 @@
-/**
- * Grid tool registry — a transport-agnostic catalogue of AI-callable operations
- * over a {@link SheetEngine}.
- *
- * Each {@link GridTool} bundles a stable name, a human-readable description, a
- * JSON-schema description of its input, and a synchronous handler. The handlers
- * here deliberately know nothing about MCP wire framing, transports, or
- * networking: they are plain functions that validate their own input and either
- * return a JSON-serialisable result or throw an `Error`. A transport layer (or
- * the {@link ToolDispatcher}) is responsible for marshalling.
- */
-
+/** Synchronous, transport-independent tools for a single authorized sheet. */
+import { FormulaError, scalarize, type CellScalar, type SheetEngine } from '@ai-path/tb-formula';
 import {
-  FormulaError,
-  scalarize,
-  type CellContent,
-  type CellScalar,
-  type FormulaValue,
-  type SheetEngine,
-} from '@ai-path/tb-formula';
+  checked, names, policy, reject, safeMessage, type GridToolName, type GridToolPolicy, type GridToolRequest,
+} from './policy.js';
 
-/** Upper bound on cells a single `get_range` call may materialize. */
-export const MAX_RANGE_CELLS = 100_000;
+export { MAX_RANGE_CELLS } from './policy.js';
 
 /** A single AI-callable grid operation. */
 export interface GridTool {
@@ -32,32 +16,6 @@ export interface GridTool {
   inputSchema: object;
   /** Execute the tool; throws `Error` on invalid input. */
   handler(input: unknown): unknown;
-}
-
-/** Narrow an unknown input to a plain record, throwing on anything else. */
-function asRecord(input: unknown): Record<string, unknown> {
-  if (typeof input !== 'object' || input === null || Array.isArray(input)) {
-    throw new Error('input must be an object');
-  }
-  return input as Record<string, unknown>;
-}
-
-/** Read a required non-negative integer field from a record. */
-function intField(record: Record<string, unknown>, key: string): number {
-  const value = record[key];
-  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
-    throw new Error(`"${key}" must be a non-negative integer`);
-  }
-  return value;
-}
-
-/** Read a required non-empty string field from a record. */
-function stringField(record: Record<string, unknown>, key: string): string {
-  const value = record[key];
-  if (typeof value !== 'string' || value.length === 0) {
-    throw new Error(`"${key}" must be a non-empty string`);
-  }
-  return value;
 }
 
 /**
@@ -78,149 +36,98 @@ export function formatValue(value: CellScalar | FormulaError): string {
   return String(value);
 }
 
-/** Reduce a {@link FormulaValue} (possibly a matrix) to a display string. */
-function formatFormulaValue(value: FormulaValue): string {
-  return formatValue(scalarize(value));
+type Options = ReturnType<typeof policy>;
+
+function schema(properties: Record<string, object>) {
+  return { type: 'object', properties, required: Object.keys(properties), additionalProperties: false };
 }
 
-/**
- * Validate that `content` is an acceptable literal/formula payload for
- * {@link SheetEngine.setContent}: a string, number, boolean, or null.
- */
-function asContent(value: unknown): CellContent {
-  if (
-    value === null ||
-    typeof value === 'string' ||
-    typeof value === 'number' ||
-    typeof value === 'boolean'
-  ) {
-    return value;
-  }
-  throw new Error('"content" must be a string, number, boolean, or null');
-}
-
-/**
- * Build the standard set of grid tools bound to a particular engine instance.
- */
-export function createGridTools(engine: SheetEngine): GridTool[] {
-  return [
-    {
-      name: 'get_cell',
+function metadata(options: Options): Record<GridToolName, Pick<GridTool, 'description' | 'inputSchema'>> {
+  const row = {
+    type: 'integer', minimum: options.bounds?.startRow ?? 0, maximum: options.bounds?.endRow ?? Number.MAX_SAFE_INTEGER,
+  };
+  const col = {
+    type: 'integer', minimum: options.bounds?.startCol ?? 0, maximum: options.bounds?.endCol ?? Number.MAX_SAFE_INTEGER,
+  };
+  const formula = { type: 'string', minLength: 1, maxLength: options.maxFormulaLength };
+  return {
+    get_cell: {
       description: 'Read the formatted display value of a single cell.',
-      inputSchema: {
-        type: 'object',
-        properties: {
-          row: { type: 'integer', minimum: 0 },
-          col: { type: 'integer', minimum: 0 },
-        },
-        required: ['row', 'col'],
-        additionalProperties: false,
-      },
-      handler(input: unknown): { value: string } {
-        const record = asRecord(input);
-        const row = intField(record, 'row');
-        const col = intField(record, 'col');
-        return { value: formatValue(engine.getValue({ row, col })) };
-      },
+      inputSchema: schema({ row, col }),
     },
-    {
-      name: 'set_cell',
-      description: 'Write a literal value or "=formula" into a cell.',
-      inputSchema: {
-        type: 'object',
-        properties: {
-          row: { type: 'integer', minimum: 0 },
-          col: { type: 'integer', minimum: 0 },
-          content: { type: ['string', 'number', 'boolean', 'null'] },
-        },
-        required: ['row', 'col', 'content'],
-        additionalProperties: false,
-      },
-      handler(input: unknown): { ok: true } {
-        const record = asRecord(input);
-        const row = intField(record, 'row');
-        const col = intField(record, 'col');
-        const content = asContent(record['content']);
-        engine.setContent({ row, col }, content);
-        return { ok: true };
-      },
+    set_cell: {
+      description: options.formulas ? 'Write a literal value or "=formula" into a cell.' : 'Write a literal value into a cell.',
+      inputSchema: schema({
+        row, col,
+        content: { type: ['string', 'number', 'boolean', 'null'], maxLength: options.maxTextLength,
+          ...(!options.formulas && { pattern: '^(?!\\s*=)' }) },
+      }),
     },
-    {
-      name: 'get_range',
-      description: 'Read a rectangular block of cells as a matrix of display strings.',
-      inputSchema: {
-        type: 'object',
-        properties: {
-          startRow: { type: 'integer', minimum: 0 },
-          startCol: { type: 'integer', minimum: 0 },
-          endRow: { type: 'integer', minimum: 0 },
-          endCol: { type: 'integer', minimum: 0 },
-        },
-        required: ['startRow', 'startCol', 'endRow', 'endCol'],
-        additionalProperties: false,
-      },
-      handler(input: unknown): { rows: string[][] } {
-        const record = asRecord(input);
-        const startRow = intField(record, 'startRow');
-        const startCol = intField(record, 'startCol');
-        const endRow = intField(record, 'endRow');
-        const endCol = intField(record, 'endCol');
-        if (endRow < startRow || endCol < startCol) {
-          throw new Error('range end must be >= range start');
-        }
-        // Bound the materialized area so an agent-supplied range cannot trigger
-        // an unbounded allocation.
-        const area = (endRow - startRow + 1) * (endCol - startCol + 1);
-        if (area > MAX_RANGE_CELLS) {
-          throw new Error(`range too large: ${area} cells (max ${MAX_RANGE_CELLS})`);
-        }
-        const rows: string[][] = [];
-        for (let row = startRow; row <= endRow; row++) {
-          const line: string[] = [];
-          for (let col = startCol; col <= endCol; col++) {
-            line.push(formatValue(engine.getValue({ row, col })));
-          }
-          rows.push(line);
-        }
-        return { rows };
-      },
+    get_range: {
+      description: `Read up to ${options.maxRangeCells} cells as a rectangular matrix of display strings.`,
+      inputSchema: schema({ startRow: row, startCol: col, endRow: row, endCol: col }),
     },
-    {
-      name: 'evaluate',
-      description: 'Evaluate a one-off formula without storing it, returning the formatted result.',
-      inputSchema: {
-        type: 'object',
-        properties: {
-          formula: { type: 'string' },
-        },
-        required: ['formula'],
-        additionalProperties: false,
-      },
-      handler(input: unknown): { result: string } {
-        const record = asRecord(input);
-        const formula = stringField(record, 'formula');
-        return { result: formatFormulaValue(engine.evaluateFormula(formula)) };
-      },
+    evaluate: {
+      description: 'Evaluate a formula without storing it and return its formatted result.',
+      inputSchema: schema({ formula }),
     },
-    {
-      name: 'define_name',
-      description: 'Define (or redefine) a named range / named value.',
-      inputSchema: {
-        type: 'object',
-        properties: {
-          name: { type: 'string' },
-          formula: { type: 'string' },
-        },
-        required: ['name', 'formula'],
-        additionalProperties: false,
-      },
-      handler(input: unknown): { ok: true } {
-        const record = asRecord(input);
-        const name = stringField(record, 'name');
-        const formula = stringField(record, 'formula');
-        engine.defineName(name, formula);
-        return { ok: true };
-      },
+    define_name: {
+      description: 'Define or replace a named range or named value.',
+      inputSchema: schema({ name: { type: 'string', minLength: 1, maxLength: options.maxNameLength }, formula }),
     },
-  ];
+  };
+}
+
+function execute(engine: SheetEngine, request: GridToolRequest, remaining: number) {
+  function display(value: CellScalar | FormulaError): string {
+    const result = formatValue(value);
+    remaining -= result.length;
+    if (remaining < 0) reject('output too large');
+    return result;
+  }
+  switch (request.name) {
+    case 'get_cell':
+      return { value: display(engine.getValue(request.input)) };
+    case 'set_cell': {
+      const { row, col, content } = request.input;
+      engine.setContent({ row, col }, content);
+      return { ok: true };
+    }
+    case 'get_range': {
+      const { startRow, startCol, endRow, endCol } = request.input;
+      const rows: string[][] = [];
+      for (let row = startRow; row <= endRow; row++) {
+        const line: string[] = [];
+        for (let col = startCol; col <= endCol; col++) line.push(display(engine.getValue({ row, col })));
+        rows.push(line);
+      }
+      return { rows };
+    }
+    case 'evaluate':
+      return { result: display(scalarize(engine.evaluateFormula(request.input.formula))) };
+    case 'define_name':
+      engine.defineName(request.input.name, request.input.formula);
+      return { ok: true };
+  }
+}
+
+/**
+ * Read-only by default. Handlers validate and authorize each invocation,
+ * including calls made directly without a dispatcher.
+ */
+export function createGridTools(engine: SheetEngine, options: GridToolPolicy = {}): GridTool[] {
+  const grants = policy(options);
+  const descriptors = metadata(grants);
+  return names.filter(name => grants.allow.has(name)).map(name => Object.freeze({
+    name,
+    ...descriptors[name],
+    handler(raw: unknown) {
+      try {
+        const request = checked(name, raw, grants);
+        return execute(engine, request, grants.maxOutputLength);
+      } catch (error) {
+        reject(safeMessage(error));
+      }
+    },
+  }));
 }

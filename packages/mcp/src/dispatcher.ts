@@ -8,6 +8,7 @@
  * networking, and SDK dependencies, so it is fully testable offline.
  */
 
+import { safeMessage } from './policy.js';
 import type { GridTool } from './tools.js';
 
 /** The uniform result of invoking a tool through the dispatcher. */
@@ -30,8 +31,9 @@ interface ToolDescriptor {
 export class ToolDispatcher {
   private readonly tools = new Map<string, GridTool>();
 
-  constructor(tools: GridTool[]) {
+  constructor(tools: readonly GridTool[]) {
     for (const tool of tools) {
+      if (this.tools.has(tool.name)) throw new Error('duplicate tool name');
       this.tools.set(tool.name, tool);
     }
   }
@@ -57,13 +59,12 @@ export class ToolDispatcher {
   call(name: string, input: unknown): ToolCallResult {
     const tool = this.tools.get(name);
     if (tool === undefined) {
-      return { ok: false, error: `unknown tool: ${name}` };
+      return { ok: false, error: 'unknown tool' };
     }
     try {
       return { ok: true, output: tool.handler(input) };
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      return { ok: false, error: message };
+      return { ok: false, error: safeMessage(err) };
     }
   }
 }
