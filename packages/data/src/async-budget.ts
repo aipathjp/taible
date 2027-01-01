@@ -159,7 +159,10 @@ export class SharedGridBudget {
 
   private enqueue(queue: Job[], weight: number, start: () => void, signal: AbortSignal, reject?: (error: Error) => void) {
     const remove = () => {
-      queue.splice(queue.indexOf(job), 1);
+      const index = queue.indexOf(job);
+      if (index < 0) return;
+      signal.removeEventListener('abort', remove);
+      queue.splice(index, 1);
       reject?.(cancel());
     };
     const job = {
@@ -169,6 +172,7 @@ export class SharedGridBudget {
     signal.addEventListener('abort', remove, { once: true });
     queue.push(job);
     queue.sort((a, b) => a.rank - b.rank);
+    return remove;
   }
 
   private drain() {
@@ -220,23 +224,36 @@ export class SharedGridBudget {
   }
 
   paint(draw: () => void, signal: AbortSignal, weight = 0): boolean {
-    if (signal.aborted || this.paints.length >= this.options.maxQueued) return false;
-    this.enqueue(this.paints, weight, draw, signal);
-    if (!this.scheduled) {
-      this.scheduled = true;
+    if (signal.aborted) return false;
+    const accepted = this.paints.length < this.options.maxQueued;
+    const withdraw = accepted ? this.enqueue(this.paints, weight, draw, signal) : undefined;
+    if (!this.scheduled) this.scheduleFrame(withdraw);
+    return accepted;
+  }
+
+  private scheduleFrame(withdraw?: () => void) {
+    this.scheduled = true;
+    try {
       this.frames(this.flush);
+    } catch (error) {
+      this.scheduled = false;
+      withdraw?.();
+      throw error;
     }
-    return true;
   }
 
   private flush = () => {
     let count = 0;
-    while (this.paints.length && count < this.options.maxPaintsPerFrame) {
-      this.paints.shift()!.start();
-      count++;
+    try {
+      while (this.paints.length && count < this.options.maxPaintsPerFrame) {
+        count++;
+        this.paints.shift()!.start();
+      }
+    } finally {
+      // A failed draw consumes its slot, but must not strand the other grids.
+      this.paintPeak = Math.max(this.paintPeak, count);
+      this.scheduled = false;
+      if (this.paints.length) this.scheduleFrame();
     }
-    this.paintPeak = Math.max(this.paintPeak, count);
-    this.scheduled = !!this.paints.length;
-    if (this.scheduled) this.frames(this.flush);
   };
 }
