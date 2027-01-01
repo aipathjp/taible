@@ -24,9 +24,11 @@ export interface XlsxWorkbook {
 
 const encoder = new TextEncoder();
 
-function xmlEscape(value: string): string {
+/** Literal CR would be normalized to LF before XML character references are decoded. */
+export function xmlEscape(value: string): string {
   return value
     .replace(/&/g, '&amp;')
+    .replace(/\r/g, '&#13;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;');

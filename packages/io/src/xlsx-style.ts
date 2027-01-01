@@ -10,7 +10,7 @@
 
 import { columnIndexToLabel } from '@ai-path/tb-core';
 import { buildZip, type ZipEntry } from './zip.js';
-import type { XlsxCell } from './xlsx.js';
+import { xmlEscape, type XlsxCell } from './xlsx.js';
 
 /** A per-cell style. Colors are 6-hex `RRGGBB` (no leading `#`). */
 export interface CellStyle {
@@ -45,14 +45,6 @@ export interface StyledWorkbook {
 }
 
 const encoder = new TextEncoder();
-
-function xmlEscape(value: string): string {
-  return value
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
-}
 
 function sanitizeSheetName(name: string, index: number): string {
   const cleaned = name.replace(/[\\/?*[\]:]/g, ' ').trim().slice(0, 31);

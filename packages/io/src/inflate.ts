@@ -11,6 +11,8 @@
  * Malformed input throws a `RangeError`.
  */
 
+import { checkLimit, defaultInflateLimits, resolveLimits, type InflateLimits } from './import-limits.js';
+
 /** Bit reader over a byte array, LSB-first within each byte (DEFLATE order). */
 class BitReader {
   private bitBuf = 0;
@@ -195,12 +197,59 @@ function readDynamicLengths(reader: BitReader): {
   return { literalTree, distanceTree };
 }
 
-/** Decode one compressed block (fixed or dynamic) into `out`. */
+interface OutputBound {
+  key: 'maxOutputBytes' | 'maxEntryBytes' | 'maxTotalBytes';
+  maximum: number;
+  used: number;
+}
+
+/** Grow only from observed data, checking whole writes before touching memory. */
+class ByteOutput {
+  private bytes = new Uint8Array(0);
+  length = 0;
+
+  constructor(private readonly bound: OutputBound) {}
+
+  private reserve(count: number): void {
+    const { key, maximum, used } = this.bound;
+    const next = this.length + count;
+    checkLimit(key, used + next, maximum);
+    if (next <= this.bytes.length) return;
+    const capacity = Math.min(maximum - used, Math.max(1024, next, this.bytes.length * 2));
+    const grown = new Uint8Array(capacity);
+    grown.set(this.bytes);
+    this.bytes = grown;
+  }
+
+  push(byte: number): void {
+    this.reserve(1);
+    this.bytes[this.length++] = byte;
+  }
+
+  append(bytes: Uint8Array): void {
+    this.reserve(bytes.length);
+    this.bytes.set(bytes, this.length);
+    this.length += bytes.length;
+  }
+
+  copy(distance: number, count: number): void {
+    this.reserve(count);
+    const start = this.length - distance;
+    // DEFLATE permits overlapping copies.
+    for (let i = 0; i < count; i++) this.bytes[this.length++] = this.bytes[start + i]!;
+  }
+
+  result(): Uint8Array {
+    return this.bytes.slice(0, this.length);
+  }
+}
+
+/** Decode one compressed block into a bounded output. */
 function inflateBlock(
   reader: BitReader,
   literalTree: HuffmanTree,
   distanceTree: HuffmanTree,
-  out: number[],
+  out: ByteOutput,
 ): void {
   for (;;) {
     const symbol = literalTree.decode(reader);
@@ -228,10 +277,7 @@ function inflateBlock(
     if (distance > out.length) {
       throw new RangeError('inflate: distance exceeds output');
     }
-    const start = out.length - distance;
-    for (let i = 0; i < length; i++) {
-      out.push(out[start + i]!);
-    }
+    out.copy(distance, length);
   }
 }
 
@@ -239,12 +285,20 @@ function inflateBlock(
  * Inflate a raw DEFLATE byte stream (RFC 1951, no zlib/gzip header).
  *
  * @param input - The compressed bytes.
+ * @param options - Input and output byte ceilings, enforced before each write.
  * @returns The decompressed bytes.
- * @throws RangeError if the input is malformed or truncated.
+ * @throws RangeError if the input is malformed, truncated or exceeds a limit.
  */
-export function inflateRaw(input: Uint8Array): Uint8Array {
+export function inflateRaw(input: Uint8Array, options: InflateLimits = {}): Uint8Array {
+  const limits = resolveLimits(defaultInflateLimits, options);
+  checkLimit('maxInputBytes', input.length, limits.maxInputBytes);
+  return inflateBounded(input, { key: 'maxOutputBytes', maximum: limits.maxOutputBytes, used: 0 });
+}
+
+/** ZIP decoding supplies the tighter of the per-entry and remaining file budgets. */
+export function inflateBounded(input: Uint8Array, bound: OutputBound): Uint8Array {
   const reader = new BitReader(input);
-  const out: number[] = [];
+  const out = new ByteOutput(bound);
   let final = 0;
 
   do {
@@ -259,8 +313,7 @@ export function inflateRaw(input: Uint8Array): Uint8Array {
       if ((len ^ 0xffff) !== nlen) {
         throw new RangeError('inflate: stored block length check failed');
       }
-      const block = reader.readBytes(len);
-      for (let i = 0; i < block.length; i++) out.push(block[i]!);
+      out.append(reader.readBytes(len));
     } else if (type === 1) {
       // Fixed Huffman block.
       inflateBlock(
@@ -278,5 +331,5 @@ export function inflateRaw(input: Uint8Array): Uint8Array {
     }
   } while (final === 0);
 
-  return Uint8Array.from(out);
+  return out.result();
 }

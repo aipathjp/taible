@@ -43,11 +43,11 @@ describe('parseHtmlTable', () => {
 });
 
 describe('parseClipboard', () => {
-  it('prefers HTML when it contains a table', () => {
+  it('uses HTML first only when explicitly selected', () => {
     const result = parseClipboard({
       text: 'ignored',
       html: '<table><tr><td>a</td><td>b</td></tr></table>',
-    });
+    }, { prefer: 'html' });
     expect(result).toEqual([['a', 'b']]);
   });
 
@@ -69,4 +69,12 @@ describe('parseClipboard', () => {
     const html = toClipboardHtml(matrix);
     expect(parseClipboard({ html })).toEqual(matrix);
   });
+});
+
+it('defaults to displayed TSV and permits formulas only in trusted edit exports', () => {
+  const input = { text: '25.0%', html: '<tr><td>0.25</td></tr>' };
+  expect(parseClipboard(input)).toEqual([['25.0%']]);
+  expect(toClipboardText([['=A2', '-10%']])).toBe("'=A2\t-10%");
+  expect(toClipboardText([['=A2']], { mode: 'edit' })).toBe('=A2');
+  expect(() => parseClipboard(input, { limits: { maxChars: 2 } })).toThrow(/maxChars/);
 });
