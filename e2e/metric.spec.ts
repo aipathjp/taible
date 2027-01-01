@@ -1,0 +1,175 @@
+import { expect, test, type Page } from '@playwright/test';
+
+const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true });
+const choose = (page: Page, name: string, value: string) => page.getByRole('combobox', { name, exact: true }).selectOption(value);
+const value = (page: Page) => page.locator('#metric-total strong');
+const report = (page: Page) => page.getByRole('region', { name: '確定した集計結果' });
+const detail = (page: Page) => page.getByRole('region', { name: '照合した明細' });
+const metrics = '/api/metrics';
+
+test.beforeEach(async ({ page }) => {
+  await page.goto('/insights');
+  await button(page, '指標と根拠').click();
+  await expect(value(page)).toHaveText('29,605円');
+});
+
+test('matches metrics on the browser, dedicated worker and loopback API without uploading rows', async ({ page }) => {
+  await page.setViewportSize({ width: 340, height: 760 });
+  const root = page.locator('.ml-kpis');
+  const local = await root.innerText();
+  await expect(root).toContainText('28,283円');
+  await expect(root).toContainText('1,322円');
+  await expect(root).toContainText('4.67%');
+  await expect(root).toContainText('86,270円');
+  await choose(page, '実行先', 'worker');
+  const started = page.waitForEvent('worker');
+  await button(page, '別スレッドで集計').click();
+  await started;
+  await expect(report(page).locator('.ml-result span')).toContainText('別スレッド');
+  expect(await root.innerText()).toBe(local);
+  await choose(page, '実行先', 'server');
+  const reply = page.waitForResponse(r => r.url().endsWith(metrics));
+  await button(page, 'ローカル APIで集計').click();
+  const res = await reply;
+  expect(res.status()).toBe(200);
+  expect(res.headers()['cache-control']).toContain('no-store');
+  expect(Object.keys(res.request().postDataJSON())).toEqual(['criteria']);
+  expect(res.request().postData()!.length).toBeLessThan(500);
+  const server = await res.json();
+  expect(server.report.total).toMatchObject({ records: 27, included: 24, missing: 2, otherCurrency: 1, value: '29605' });
+  expect(server.report.invalidDates).toBe(1);
+  expect(server.heapDelta).toEqual(expect.any(Number));
+  expect((await res.text())).not.toContain('A-');
+  await expect(report(page).locator('.ml-result span')).toContainText('ローカル API');
+  expect(await root.innerText()).toBe(local);
+  await page.locator('.ml-panel summary').click();
+  await expect(page.locator('.ml-measures tbody tr')).toHaveCount(3);
+  await expect(page.locator('.ml-panel')).toContainText('推定量');
+  await expect(page.locator('.ml-panel')).toContainText('実測');
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(340);
+  const read = page.waitForResponse(r => r.url().endsWith(metrics));
+  await button(page, '全行 / 全列 の根拠').click();
+  const checked = (await (await read).json()).detail;
+  expect(checked.rows).toHaveLength(20);
+  expect(checked.omitted).toBe(7);
+  for (const row of checked.rows) {
+    expect(Object.keys(row).sort()).toEqual(['amount','billed','channel','order','returned','sold','tea','unit','units']);
+  }
+  await expect(detail(page).getByRole('grid')).toHaveAttribute('aria-rowcount', '20');
+  await expect(detail(page)).toContainText('構成比 100.00%');
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(340);
+  await button(page, '販売分析に戻る').click();
+  await expect(page.getByRole('heading', { name: '日本茶の販売分析' })).toBeVisible();
+});
+
+test('distinguishes dictionary terms, missing values, open months, source corrections and narrative references', async ({ page }) => {
+  await button(page, '根拠付きの説明を確認').click();
+  await expect(page.locator('.ml-explanation')).toContainText('差分');
+  await expect(page.locator('.ml-explanation')).toContainText('1322円');
+  await button(page, '根拠の数値へ').click();
+  await expect(page.locator('#metric-difference')).toBeFocused();
+  await page.getByText('データ品質と補正案', { exact: true }).click();
+  await expect(page.locator('.ml-quality')).toContainText('１,２００ → 1200');
+  await expect(page.locator('.ml-quality')).toContainText('無効な日付');
+  await choose(page, '検査行の扱い', 'correct');
+  await expect(value(page)).toHaveText('29,605円');
+  await button(page, '手元で集計').click();
+  await expect(value(page)).toHaveText('30,805円');
+  await expect(page.locator('.ml-change')).toContainText('27 行・29,605円');
+  await expect(page.locator('.ml-change')).toContainText('27 行・30,805円');
+  await choose(page, '検査行の扱い', 'omit');
+  await button(page, '手元で集計').click();
+  await expect(value(page)).toHaveText('28,885円');
+  await expect(page.locator('.ml-change')).toContainText('26 行・28,885円');
+  await page.getByText('指標辞書と計算条件', { exact: true }).click();
+  await choose(page, '欠測の扱い', 'reject');
+  await button(page, '手元で集計').click();
+  await expect(value(page)).toContainText('欠測のため保留');
+  const search = page.getByPlaceholder('件数、日付、金額');
+  await search.fill('件数');
+  await expect(page.locator('.ml-candidates button')).toHaveCount(3);
+  await button(page, '受注件数').click();
+  await search.fill('日付');
+  await expect(page.locator('.ml-candidates button')).toHaveCount(2);
+  await button(page, '請求日').click();
+  await choose(page, '比較先', 'month');
+  await choose(page, '移動平均', '6');
+  await choose(page, '年度の開始', '1');
+  await button(page, '手元で集計').click();
+  await expect(report(page)).toContainText('受注件数');
+  await expect(report(page)).toContainText('請求日');
+  await expect(page.locator('#metric-baseline')).toContainText('2026-05');
+  await expect(page.locator('#metric-movingAverage')).toContainText('6 か月');
+  await expect(page.locator('#metric-cumulative')).toContainText('2026-01');
+  await choose(page, '対象月', '2026-07');
+  await button(page, '手元で集計').click();
+  await expect(value(page)).toContainText('未締め');
+  await expect(page.getByRole('region', { name: '指標のクロス集計' })).toHaveCount(0);
+});
+
+test('rechecks details, rejects changed grants and versions, and refuses unknown choices before processing', async ({ page }) => {
+  await choose(page, '実行先', 'server');
+  await button(page, 'ローカル APIで集計').click();
+  await expect(report(page).locator('.ml-result span')).toContainText('ローカル API');
+  const observed = page.waitForRequest(r => r.url().endsWith(metrics));
+  await button(page, '煎茶 / 直営店 の根拠').click();
+  const body = (await observed).postDataJSON();
+  await expect(detail(page)).toContainText('2,554円');
+  await page.getByLabel('明細の閲覧権限を停止して試す').check();
+  await expect(detail(page)).toHaveCount(0);
+  const rejected = page.waitForResponse(r => r.url().endsWith(metrics));
+  await button(page, '全行 / 全列 の根拠').click();
+  expect((await rejected).status()).toBe(403);
+  await expect(page.getByRole('main').getByRole('alert')).toContainText('閲覧権限');
+  await expect(detail(page)).toHaveCount(0);
+  const post = async (payload: unknown, status: number, origin = new URL(page.url()).origin) => {
+    const res = await page.request.post(metrics, { data: payload, headers: { Origin: origin } });
+    expect(res.status()).toBe(status);
+    expect(await res.json()).toEqual({ kind: 'denied' });
+  };
+  await post({ ...body, detail: { ...body.detail, revision: 'stale' } }, 403);
+  await post({ ...body, detail: { ...body.detail, accessVersion: 'changed' } }, 403);
+  await post({ ...body, criteria: { ...body.criteria, area: '東日本' } }, 403);
+  await post({ ...body, criteria: { ...body.criteria, role: 'admin' } }, 400);
+  await post({ ...body, criteria: { ...body.criteria, size: 500_000_000 } }, 400);
+  await post({ criteria: {}, extra: 'x'.repeat(5000) }, 400);
+  await post(body, 403, 'https://example.invalid');
+});
+
+test('leaves the prior result on axis overflow and aggregates every group after explicit reduction', async ({ page }) => {
+  await choose(page, '集計軸', 'detail');
+  await button(page, '手元で集計').click();
+  await expect(page.getByRole('main').getByRole('alert')).toContainText('729 交点');
+  await expect(value(page)).toHaveText('29,605円');
+  await button(page, '上位 5 組とその他で再集計').click();
+  await expect(report(page)).toContainText('729 交点 → 36 交点');
+  await expect(value(page)).toHaveText('29,605円');
+  await button(page, 'その他 22組 / 全列 の根拠').click();
+  await expect(detail(page)).toContainText('22 行から再計算');
+  await expect(detail(page)).toContainText('ほか 2 行は未取得');
+});
+
+test('selects execution before generating larger sources and preserves the last result on cancellation', async ({ page }) => {
+  await choose(page, '元データ', '36000');
+  const worker = page.waitForEvent('worker');
+  await button(page, '別スレッドで集計').click();
+  await worker;
+  await expect(report(page).locator('.ml-result span')).toContainText('別スレッド');
+  const previous = await value(page).innerText();
+  await choose(page, '元データ', '216000');
+  await button(page, 'ローカル APIで集計').click();
+  await button(page, '処理を中止').click();
+  await expect(page.getByRole('main').getByRole('alert')).toContainText('中止しました');
+  await expect(value(page)).toHaveText(previous);
+  await choose(page, '集計軸', 'detail');
+  const large = page.waitForResponse(r => r.url().endsWith(metrics));
+  await button(page, 'ローカル APIで集計').click();
+  const { report: result } = await (await large).json();
+  expect(result.plan.intersections).toBeGreaterThan(100_000_000);
+  expect(result.cells).toEqual([]);
+  expect(result.plan.rows).toEqual([]);
+  await expect(value(page)).toHaveText(previous);
+  await button(page, '茶種と販路に戻して再集計').click();
+  await expect(report(page).locator('.ml-result span')).toContainText('ローカル API');
+  await expect(value(page)).not.toHaveText(previous);
+});
