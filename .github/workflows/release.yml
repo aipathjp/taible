@@ -1,23 +1,7 @@
 name: Release (npm)
 
-# npm への公開を CI に寄せるための workflow。
-#
-# 主経路は **npm Trusted Publishing (OIDC)** で、npm トークンを一切持たない。
-#   - GitHub が発行する OIDC トークンで npm に認証するため secrets が不要
-#   - 対話の 2FA (EOTP) が発生しない
-#   - provenance (来歴証明) が自動で付く
-#
-# 事前に一度だけ、npmjs.com の各パッケージ設定で Trusted Publisher を登録する:
-#   Settings → Publishing access → Trusted publisher
-#     Repository        : aipathjp/taible
-#     Workflow filename : release.yml
-#
-# NPM_TOKEN secret が登録されていれば、そちらでも publish できる (フォールバック)。
-#
-# workspace: プロトコルの解決に注意:
-#   packages/react は tb-core / tb-data / tb-formula を "workspace:*" で参照している。
-#   `npm publish` はこれを書き換えられないため、**pnpm pack で tarball を作り**
-#   (この時点で実バージョンへ解決される)、その tarball を `npm publish` する。
+# Configure npm Trusted Publishing for this workflow in each package.
+# The build job never receives an OIDC grant or a registry token.
 
 on:
   workflow_dispatch:
@@ -36,88 +20,157 @@ on:
 
 permissions:
   contents: read
-  id-token: write # npm Trusted Publishing (OIDC) に必須
 
 concurrency:
   group: release-npm
   cancel-in-progress: false
 
 jobs:
-  release:
+  verify:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
+    outputs:
+      selected: ${{ steps.select.outputs.files }}
+      digest: ${{ steps.select.outputs.digest }}
+      archive: ${{ steps.select.outputs.archive }}
+    env:
+      NEXT_TELEMETRY_DISABLED: '1'
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: pnpm/action-setup@v4
-
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24
-          registry-url: 'https://registry.npmjs.org'
           cache: pnpm
-
-      # OIDC (Trusted Publishing) は npm >= 11.5.1 が必要
-      - name: Ensure npm supports trusted publishing
-        run: |
-          npm install -g npm@latest
-          npm --version
-
       - run: pnpm install --frozen-lockfile
-
-      # 壊れたものを公開しないためのゲート
       - run: pnpm run build
-      - run: pnpm exec vitest run
+      - run: pnpm exec vitest run --coverage
+      - run: pnpm run lint
       - run: pnpm run typecheck
+      - run: pnpm run docs:build
+      - run: pnpm --filter ./examples/playground run typecheck
+      - run: pnpm run test:release
+      - name: Exercise browser layout, input and clipboard behavior
+        run: |
+          pnpm exec playwright install --with-deps chromium
+          pnpm exec playwright test --workers=1 --retries=0 --output="$RUNNER_TEMP/browser" \
+            e2e/operations.spec.ts e2e/reports.spec.ts e2e/ownership.spec.ts e2e/drag-interruption.spec.ts
 
-      - name: Publish packages whose version is not on npm yet
-        env:
-          # OIDC を使う場合この secret は不要 (空でよい)。
-          # 登録されていればトークン認証のフォールバックとして機能する。
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-          FILTER: ${{ inputs.packages }}
-          DRY_RUN: ${{ inputs.dry_run }}
+      - name: Check source, rebuild and compare both import conditions
+        id: pack
         run: |
           set -euo pipefail
-          published=0
-          skipped=0
+          directory=$(mktemp -d "$RUNNER_TEMP/taible-pack.XXXXXX")
+          pnpm run check:packages "$directory" --rebuild
+          node examples/playground/verify-consumption.mjs --archives "$directory"
+          pnpm run check:compat "$directory" --registry
+          echo "directory=$directory" >> "$GITHUB_OUTPUT"
 
-          for dir in packages/*/; do
-            pkg="${dir%/}"
-            name=$(node -p "require('./$pkg/package.json').name")
-            version=$(node -p "require('./$pkg/package.json').version")
-            private=$(node -p "String(require('./$pkg/package.json').private === true)")
+      - name: Compare measured performance with the pinned release
+        env:
+          ARCHIVES: ${{ steps.pack.outputs.directory }}
+        run: pnpm run check:performance "$ARCHIVES" --registry "$RUNNER_TEMP/performance.json"
+      - name: Keep performance and reduced-size diagnostics separate from packages
+        if: ${{ always() && steps.pack.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: performance-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/performance.json
+          if-no-files-found: error
+          retention-days: 14
 
-            if [ "$private" = "true" ]; then
-              echo "skip (private): $name"
-              skipped=$((skipped+1)); continue
-            fi
+      - name: Select unpublished versions after verifying all archives
+        id: select
+        env:
+          DIRECTORY: ${{ steps.pack.outputs.directory }}
+          FILTER: ${{ inputs.packages }}
+        run: |
+          set -euo pipefail
+          digest=$(sha256sum "$DIRECTORY/inventory.json" | cut -d' ' -f1)
+          files=$(node scripts/check-release.mjs "$DIRECTORY" --pending "$FILTER" | paste -sd, -)
+          echo "Verified inventory SHA-256 $digest"
+          echo "Pending packages: ${files:-none}"
+          {
+            echo "digest=$digest"
+            echo "files=$files"
+            echo "archive=taible-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          } >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ steps.select.outputs.archive }}
+          path: ${{ steps.pack.outputs.directory }}
+          if-no-files-found: error
+          retention-days: 30
 
-            # 対象を絞る指定があれば従う
-            if [ -n "${FILTER:-}" ] && ! echo ",${FILTER}," | grep -q ",$(basename "$pkg")," ; then
-              echo "skip (not in filter): $name"
-              skipped=$((skipped+1)); continue
-            fi
+  publish:
+    needs: verify
+    if: ${{ !inputs.dry_run && needs.verify.outputs.selected != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ${{ needs.verify.outputs.archive }}
+          path: ${{ runner.temp }}/verified
+      - name: Verify the complete transfer before publishing any package
+        working-directory: ${{ runner.temp }}/verified
+        env:
+          SOURCE_SHA: ${{ github.sha }}
+          INVENTORY_SHA256: ${{ needs.verify.outputs.digest }}
+          SELECTED: ${{ needs.verify.outputs.selected }}
+        run: |
+          set -euo pipefail
+          node --input-type=module > "$RUNNER_TEMP/selected.txt" <<'VERIFY'
+          import assert from 'node:assert/strict';
+          import { createHash } from 'node:crypto';
+          import { lstatSync, readFileSync, readdirSync } from 'node:fs';
 
-            # 既に同じ版が公開されていれば何もしない (再実行しても安全)
-            if npm view "$name@$version" version >/dev/null 2>&1; then
-              echo "skip (already published): $name@$version"
-              skipped=$((skipped+1)); continue
-            fi
-
-            echo "::group::publish $name@$version"
-            # workspace: を実バージョンへ解決した tarball を作る
-            tgz=$(cd "$pkg" && pnpm pack --pack-destination "$RUNNER_TEMP" | tail -1)
-
-            if [ "${DRY_RUN:-false}" = "true" ]; then
-              npm publish "$tgz" --access public --provenance --dry-run
-            else
-              npm publish "$tgz" --access public --provenance
-              published=$((published+1))
-            fi
-            echo "::endgroup::"
-          done
-
-          echo "published=$published skipped=$skipped"
-          if [ "$published" -eq 0 ] && [ "${DRY_RUN:-false}" != "true" ]; then
-            echo "::notice::公開対象はありませんでした (全て公開済み)"
-          fi
+          const read = name => {
+            assert(lstatSync(name).isFile(), 'Expected regular release file');
+            return readFileSync(name);
+          };
+          const digest = data => createHash('sha256').update(data).digest('hex');
+          const bytes = read('inventory.json');
+          assert.equal(digest(bytes), process.env.INVENTORY_SHA256);
+          const inventory = JSON.parse(bytes);
+          assert.equal(inventory.schema, 1);
+          assert.equal(inventory.commit, process.env.SOURCE_SHA);
+          assert.equal(inventory.clean, true);
+          assert.equal(inventory.rebuilt, true);
+          assert.equal(inventory.repository, 'git+https://github.com/aipathjp/taible.git');
+          assert.match(inventory.version, /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/);
+          const keys = ['core', 'formula', 'data', 'io', 'collab', 'ai', 'mcp', 'react'];
+          assert.deepEqual(inventory.packages.map(item => item.key), keys);
+          const sums = [];
+          const files = [];
+          for (const pkg of inventory.packages) {
+            assert.equal(pkg.name, '@ai-path/tb-' + pkg.key);
+            assert.equal(pkg.version, inventory.version);
+            assert.equal(pkg.file, 'ai-path-tb-' + pkg.key + '-' + pkg.version + '.tgz');
+            const archive = read(pkg.file);
+            assert.equal(archive.length, pkg.bytes);
+            assert.equal(digest(archive), pkg.sha256);
+            sums.push(pkg.sha256 + '  ' + pkg.file + '\n');
+            files.push(pkg.file);
+          }
+          assert.equal(read('SHA256SUMS').toString(), sums.join(''));
+          assert.deepEqual(readdirSync('.').sort(), ['SHA256SUMS', 'inventory.json', ...files].sort());
+          const chosen = process.env.SELECTED.split(',');
+          assert.deepEqual(chosen, files.filter(name => chosen.includes(name)));
+          for (const name of chosen) console.log(name);
+          VERIFY
+      - name: Publish the verified selection with npm Trusted Publishing
+        working-directory: ${{ runner.temp }}/verified
+        run: |
+          set -euo pipefail
+          node -e 'const [a,b,c] = process.argv[1].split(".").map(Number); if (!(a > 11 || (a === 11 && (b > 5 || (b === 5 && c >= 1))))) throw Error("npm 11.5.1 or newer required")' "$(npm --version)"
+          while IFS= read -r archive; do
+            npm publish "./$archive" --ignore-scripts --access public --provenance --registry=https://registry.npmjs.org/
+          done < "$RUNNER_TEMP/selected.txt"

@@ -1,0 +1,34 @@
+{
+  "ai": {
+    "version": "0.3.0",
+    "integrity": "sha512-RPzy71W8NM6Pwpl/Y8RMc2toOuCqXMUFRaMJz+HNWOr8m+y962tmP8A9kDkFi/NzSJp9E2dep21mF3g/2tX4Cg=="
+  },
+  "collab": {
+    "version": "0.3.0",
+    "integrity": "sha512-J/u7M3exYc6pGH91i582xD63uXAcEbtTRRiD4hqn3fa5hKgh2+PEKyyTdqe/wqC0FJ12LcYYoP7A5zSewnnvyw=="
+  },
+  "core": {
+    "version": "0.3.0",
+    "integrity": "sha512-12VdpLyfSpODCNUdbimKuqRZqObBpp1ZPi6xgZ7Ji4M5aGAxlZ87j4nOqB0Ca7JsH6lMc7lLKIHgAm0oYCdCpw=="
+  },
+  "data": {
+    "version": "0.3.0",
+    "integrity": "sha512-pP9ZHiDahFjdeRexpd07rJKMxr6rCP6O+P7ea6wI55WeiCLIgZPIsKVUlTHL/7tAZ9CfJBfhx2Aj+L8/8qIMpA=="
+  },
+  "formula": {
+    "version": "0.3.0",
+    "integrity": "sha512-4uCLHRMR1tI+uEXEL5+XtJ15itpSZmGlYUMWfRiCp2caKSg4tiu3Nt0CSPAcOcb3z4+Aq1lPauDuc+/AO2jHvw=="
+  },
+  "io": {
+    "version": "0.3.0",
+    "integrity": "sha512-Nunt/TDK2KUfE9AW5IdOKvd4yYqO0NXSy9fbiGKMzyd0tgw0F24sIZ4RGC2KqMzrx+GQVnG+0W2V6QUeNG/XRQ=="
+  },
+  "mcp": {
+    "version": "0.3.0",
+    "integrity": "sha512-KtV6e4l5l2XtFEzldA3d6pnaSfTPCRfRfB1ca6X1FWszTMoBzWyoJnsbtRMlM6eACz54QFkD8sSYuHARHABKzA=="
+  },
+  "react": {
+    "version": "0.4.2",
+    "integrity": "sha512-2zqltkDiglOGloWbNMPwgWpme2NqVG/xc3Bv6xSXFllylfu3esEO1v8vuWaxwz/STRHivFx8alGO5W5j9aiOYA=="
+  }
+}

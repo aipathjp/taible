@@ -1,0 +1,16 @@
+{
+  "warmups": 2,
+  "trials": 20,
+  "rows": 10000,
+  "reducedRows": 1000,
+  "columns": 20,
+  "dominantPercent": 80,
+  "formulaStride": 25,
+  "editStride": 10,
+  "blockSize": 100,
+  "latencyMs": 2,
+  "maxP95Ms": 2000,
+  "maxRssMiB": 960,
+  "maxMedianRatio": 2.5,
+  "noiseFloorMs": 100
+}
