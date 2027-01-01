@@ -1,5 +1,14 @@
 # @ai-path/tb-react
 
+## 1.0.0
+
+- The public release uses `GPL-3.0-only`. The package name is unchanged.
+- Keep `LatticaGrid` and existing DOM hooks. Add `TaibleGrid` as an alias, `TaibleTable` for row controls and `TaibleGroup` for titled, independently controlled grids.
+- Copy and paste displayed labels by default. Use `clipboardMode="edit"` only to transfer trusted original input. Set `formulaPolicy: 'literal'` when loading records from untrusted sources.
+- Add design templates, a design panel, per-edge padding, vertical alignment, glass and opaque surfaces, column width presets and bounded body scrolling.
+- Add typed header filters, multiple sort levels, field-based queries and grid-wide or per-column controls. Text conditions use display labels unless `allowRawTextFilter` is enabled.
+- Add `TaibleAsyncGrid` and chunked cell updates. Cancel interrupted drag selection or resize when focus moves away or the primary button is released outside the grid.
+
 ## 0.4.2 (2026-08-08)
 
 ### Fixed
@@ -16,17 +25,15 @@
 
 - **`<LatticaGrid imeSafeInput>` — opt-in surface for Japanese/CJK input.** The grid
   root is a `div[tabindex=0]`; a `div` cannot host IME composition, so while focus
-  sat there the first character of a conversion was swallowed (`sakurai` → `あくらい`):
+  sat there the first character of a conversion was swallowed during composition:
   `interpretKey` treats it as `{ type: 'edit', initial }` and opens the editor with it
-  as the draft, so the IME never receives it. `editSelection='end'` only turned it into
-  `sあくらい`. With `imeSafeInput`, a transparent textarea is kept focused over the
+  as the draft. With `imeSafeInput`, a transparent textarea is kept focused over the
   active cell so composition is alive before the first keystroke and the whole
   conversion lands. Commits still flow through `beginEdit` → `updateDraft` →
   `commitEdit`, so validation and persistence are unchanged.
 
   Opt-in because it moves where DOM focus lives, which callers may depend on.
-  Recommended for any grid that accepts Japanese text. Both defects were reproduced
-  and verified against real Chromium via CDP `Input.imeSetComposition`.
+  Recommended for grids that accept Japanese text.
 
 ## 0.4.0 (2026-08-08)
 
@@ -65,7 +72,7 @@
 
 ## 0.3.0 (2026-07-05)
 
-- tayca Handsontable-replacement batches (PRs #58–#77): `bar` / `link` cell
+- Added `bar` / `link` cell
   types, multi-line headers, `wrap` + `autoSizeRows`, `EditorRegistry`,
   `displayValue`, comments + `cellTooltip`, `summaryRows`, `elapsed` / `time`
   options, full-width input policy, navigation & context-menu options,

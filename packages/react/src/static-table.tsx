@@ -1,9 +1,15 @@
-import { type ReactElement } from 'react';
+import { type CSSProperties, type ReactElement } from 'react';
 import { columnIndexToLabel, computeHeaderLayout, type ColumnNode } from '@ai-path/tb-core';
 import type { GridController } from './controller.js';
-import type { CellAlign } from './cell-types.js';
+import { checkCellLayout, resolveCellLayout, textAlignment } from './cell-layout.js';
+import { reportPages, type PrintReport } from './print-report.js';
+import { outputMask } from './output-policy.js';
+import { resolveTheme, type GridTheme } from './theme.js';
 
 export interface StaticTableOptions {
+  report?: PrintReport;
+  /** Apply the same text placement as the interactive grid. */
+  theme?: Partial<GridTheme>;
   includeHeaders?: boolean;
   includeRowNumbers?: boolean;
   maxRows?: number;
@@ -29,10 +35,6 @@ function positiveRowLimit(maxRows: number | undefined, rowCount: number): number
     return rowCount;
   }
   return Math.max(0, Math.min(rowCount, Math.floor(maxRows)));
-}
-
-function alignStyle(align: CellAlign | undefined): { textAlign?: CellAlign } | undefined {
-  return align === undefined ? undefined : { textAlign: align };
 }
 
 function visibleLeafCount(controller: GridController, startLeaf: number, endLeaf: number): number {
@@ -161,8 +163,38 @@ export function renderStaticTable(
   const rowCount = controller.getRowCount();
   const colCount = controller.getColCount();
   const renderedRows = positiveRowLimit(options.maxRows, rowCount);
+  if (options.report) {
+    return reportPages(controller, columns ?? [], options.report, options, renderedRows, className);
+  }
   const remainingRows = rowCount - renderedRows;
   const headers = includeHeaders ? headerRows(controller, columns) : [];
+  const theme = resolveTheme(options.theme);
+  const leaves = columns && computeHeaderLayout(columns).leaves;
+  leaves?.forEach(leaf => checkCellLayout(leaf.def));
+  const bodyCell = (row: number, col: number) => {
+    const merge = controller.getMerge(row, col);
+    if (merge && (merge.row !== row || merge.col !== col)) return null;
+    const def = leaves?.[controller.view.cols.getPhysicalIndex(col)]?.def;
+    const layout = def && (def.cellPadding || def.verticalAlign)
+      ? resolveCellLayout(theme, def, controller.getCellMeta(row, col))
+      : controller.getCellTextLayout(row, col, theme);
+    const align = controller.getColumnAlign(col) ?? def?.align;
+    const style: CSSProperties = { textAlign: align };
+    if (layout) {
+      style.textAlign = textAlignment(controller.getColumnType(col) ?? def?.type, align);
+      style.verticalAlign = layout.verticalAlign;
+      style.padding = `${layout.top}px ${layout.right}px ${layout.bottom}px ${layout.left}px`;
+      style.height = controller.getRowHeight(row);
+      style.boxSizing = 'border-box';
+    }
+    return (
+      <td key={col} style={style}
+        rowSpan={merge ? Math.min(merge.rowspan, renderedRows - row) : undefined}
+        colSpan={merge ? Math.min(merge.colspan, colCount - col) : undefined}>
+        {outputMask(def?.copyPolicy) ?? controller.getDisplay(row, col)}
+      </td>
+    );
+  };
   const footerColSpan = colCount + (includeRowNumbers ? 1 : 0);
 
   return (
@@ -192,11 +224,7 @@ export function renderStaticTable(
         {Array.from({ length: renderedRows }, (_, row) => (
           <tr key={row}>
             {includeRowNumbers && <th scope="row">{row + 1}</th>}
-            {Array.from({ length: colCount }, (_, col) => (
-              <td key={col} style={alignStyle(controller.getColumnAlign(col))}>
-                {controller.getDisplay(row, col)}
-              </td>
-            ))}
+            {Array.from({ length: colCount }, (_, col) => bodyCell(row, col))}
           </tr>
         ))}
       </tbody>
