@@ -114,5 +114,6 @@ describe('isHeaderLabelClipped', () => {
     // "\n" is a real line break in the DOM header; the band grows vertically.
     expect(isHeaderLabelClipped({ ...base, label: 'aaaa\naaaaaaaa' })).toBe(false);
     expect(isHeaderLabelClipped({ ...base, label: 'aaaa\n' + 'a'.repeat(20) })).toBe(true);
+    expect(isHeaderLabelClipped({ ...base, label: 'a'.repeat(20) + '\naaaa' })).toBe(true);
   });
 });

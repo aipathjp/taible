@@ -5,7 +5,7 @@ The framework-agnostic data-grid engine at the heart of Taible. It provides the 
 ## Install
 
 ```sh
-pnpm add @ai-path/tb-core
+pnpm add @ai-path/tb-core@1
 ```
 
 ## API overview
@@ -75,6 +75,33 @@ cf.addRule(rule);
 cf.styleFor(150); // -> { background: '#fee', bold: true }
 ```
 
+### Bounded pivot tables
+
+```ts
+import { pivot, pivotToMatrix } from '@ai-path/tb-core';
+
+const records = [
+  { region: 'North', month: 'Jan', units: 8 },
+  { region: 'North', month: 'Jan', units: 9 },
+];
+const totals = pivot(records, {
+  rows: ['region'], columns: ['month'], value: 'units', agg: 'sum',
+  typedKeys: true, maxRowGroups: 100, maxColumnGroups: 12, maxCells: 1200,
+});
+const matrix = pivotToMatrix(totals);
+```
+
+The optional limits constrain distinct row groups, distinct column groups
+and their product. By default these dimensions are unbounded. `typedKeys`
+keeps `1` and `'1'` distinct.
+
+### Clipboard limits
+
+`defaultClipboardLimits` bounds rows, columns, cells, characters per cell
+and total text. Pass smaller limits at the application boundary.
+`toClipboardText` and `toClipboardHtml` protect formula-like labels by
+default. Pass `{ mode: 'edit' }` only for trusted original input.
+
 ### Other models
 
 - `SizeManager` — row/column size tracking with defaults and overrides.
@@ -86,3 +113,12 @@ cf.styleFor(150); // -> { background: '#fee', bold: true }
 - Fill: `detectSeries` / `extendSeries` (`SeriesKind`) and `fillRegion` (`FillDirection`).
 - Persistence: `serializeState` / `deserializeState` / `emptyState` (`GridStateSnapshot`).
 - Eventing: `Emitter`, `HookBus`.
+
+## License
+
+The public release is [GPL-3.0-only](https://github.com/aipathjp/taible/blob/main/LICENSE)
+as of version 1.0.0. AI-Path, Inc. may grant a named recipient separate
+written terms for rights it can license. This package grants no such permission.
+See the [notice](https://github.com/aipathjp/taible/blob/main/NOTICE) for the scope
+of earlier licenses and third-party rights. Each archive includes a source
+workspace and [build instructions](https://github.com/aipathjp/taible/blob/main/BUILD.md).

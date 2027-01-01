@@ -198,6 +198,19 @@ describe('readXlsx parses hand-built OOXML fixtures', () => {
     ]);
   });
 
+  it('keeps a valid sheet mapping when sibling relationships are incomplete', () => {
+    const relationships = enc(
+      '<Relationships><Relationship Id="rId1" Target="worksheets/data.xml"/>' +
+        '<Relationship Id="rId1"/><Relationship Target="other.xml"/></Relationships>',
+    );
+    const bytes = buildZip([
+      { name: 'xl/workbook.xml', data: workbook },
+      { name: 'xl/_rels/workbook.xml.rels', data: relationships },
+      { name: 'xl/worksheets/data.xml', data: enc('<worksheet><sheetData><row><c r="A1"><v>7</v></c></row></sheetData></worksheet>') },
+    ]);
+    expect(readXlsx(bytes).sheets).toEqual([{ name: 'S1', rows: [[7]] }]);
+  });
+
   it('emits an empty sheet when the worksheet part or relationship is missing', () => {
     const wbXml = enc(
       `<?xml version="1.0"?><workbook><sheets>` +

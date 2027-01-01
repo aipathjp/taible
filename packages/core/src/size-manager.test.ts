@@ -107,12 +107,15 @@ describe('variable sizing with overrides', () => {
 describe('setCount', () => {
   it('grows and shrinks, dropping out-of-range overrides', () => {
     const sm = make(10, 20);
+    sm.setSize(4, 30);
     sm.setSize(8, 50);
     sm.setCount(5);
     expect(sm.getCount()).toBe(5);
-    expect(sm.getTotalSize()).toBe(100); // override at 8 dropped
+    expect(sm.getTotalSize()).toBe(110); // only the override at 4 survives
     sm.setCount(20);
-    expect(sm.getTotalSize()).toBe(400);
+    expect(sm.getSize(4)).toBe(30);
+    expect(sm.getSize(8)).toBe(20);
+    expect(sm.getTotalSize()).toBe(410);
   });
 
   it('rejects negative count', () => {

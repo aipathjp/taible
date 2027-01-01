@@ -18,6 +18,7 @@
     "@ai-path/tb-formula": "workspace:*",
     "@ai-path/tb-io": "workspace:*",
     "@ai-path/tb-collab": "workspace:*",
+    "@ai-path/tb-mcp": "workspace:*",
     "@ai-path/tb-react": "workspace:*",
     "next": "^15.5.29",
     "react": "^19.0.0",

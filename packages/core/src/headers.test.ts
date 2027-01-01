@@ -27,6 +27,20 @@ describe('computeHeaderLayout — flat columns', () => {
     expect(layout.rows[0]!.map((c) => c.colSpan)).toEqual([1, 1, 1]);
   });
 
+  it('omits a nested group when all its children are hidden by default', () => {
+    const layout = computeHeaderLayout([{
+      headerName: 'Report',
+      children: [
+        { headerName: 'Details', collapsible: true, collapsedByDefault: true,
+          children: [leaf('Notes', { showWhen: 'open' })] },
+        leaf('Total'),
+      ],
+    }]);
+    expect(layout.depth).toBe(2);
+    expect(layout.rows[0]?.[0]).toMatchObject({ label: 'Report', colSpan: 1 });
+    expect(layout.leaves.map(l => l.def.headerName)).toEqual(['Total']);
+  });
+
   it('keeps rich leaf metadata without changing layout', () => {
     const layout = computeHeaderLayout([
       leaf('Amount', {

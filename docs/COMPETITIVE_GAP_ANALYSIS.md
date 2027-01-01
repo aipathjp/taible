@@ -18,8 +18,7 @@ jspreadsheet、および Excel / Google Sheets のパワー機能を横断調査
   要約・翻訳・分類 / セマンティック検索 / ワークフロー HITL）。AG Grid が v33 で AI Toolkit/MCP を
   Enterprise 化し始めた程度で、ここまで広い AI 機能を内蔵する OSS 級は稀。**最大の差別化。**
 - **MCP ツールレジストリ**（get/set/range/evaluate/define_name）。AI エージェント駆動。
-- **クリーンルーム MIT 数式エンジン**（自前 DAG）。Handsontable/Univer が依存する HyperFormula は
-  GPLv3 or 商用。**ライセンス上の明確な優位。**
+- **クリーンルーム実装の数式エンジン**（自前 DAG）。1.0.0 以降の公開版は GPL-3.0-only。
 - **CRDT 共同編集 + プレゼンス**（LWW + 分数インデックス）。多くのグリッドが未内蔵。
 - **Canvas 描画の性能**（100万行×1000列で実測 ~8000fps）。
 - **配列スピル（動的配列）**＋ 135 関数 ＋ 名前付き範囲 ＋ R1C1。

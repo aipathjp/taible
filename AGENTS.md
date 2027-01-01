@@ -6,19 +6,19 @@ correctly. It is task-oriented and copy-paste friendly. For human prose see
 
 ## What Taible is
 
-A clean-room, **MIT-licensed** data grid + spreadsheet engine for **React /
-Next.js**. No GPL/Handsontable/HyperFormula code. Canvas rendering + DOM editing
+A clean-room data grid and spreadsheet engine for **React / Next.js**. The public
+release is **GPL-3.0-only** starting at 1.0.0. See [NOTICE](NOTICE). Canvas rendering + DOM editing
 hybrid, a self-built Excel-compatible formula engine (150 functions), CRDT
 collaboration, AI-native helpers, and an MCP tool layer.
 
-Monorepo (pnpm). Eight published packages:
+Monorepo (pnpm). Eight packages:
 
 | Package | Import from | Purpose |
 |---|---|---|
 | `@ai-path/tb-core` | `@ai-path/tb-core` | Headless models: sizes, selection, undo, merge, validation, conditional format (value + visual), number format, aggregate, pivot, sparkline, chart layout, detail, fill, coords. No React/DOM. |
 | `@ai-path/tb-formula` | `@ai-path/tb-formula` | `SheetEngine`, parser, 150 functions, dependency graph, spill, named ranges, R1C1, structured refs. |
 | `@ai-path/tb-data` | `@ai-path/tb-data` | Visual↔physical index mapping, sort/filter models, nested rows, `DataView`, `AsyncRowModel`. |
-| `@ai-path/tb-react` | `@ai-path/tb-react` | `<LatticaGrid>`, `<LatticaStatusBar>`, `<LatticaChart>`, `useGridController`, themes/palette/density. |
+| `@ai-path/tb-react` | `@ai-path/tb-react` | `<LatticaGrid>`, `<TaibleTable>`, `<TaibleGroup>`, `<TaibleAsyncGrid>`, `useGridController`, design settings. |
 | `@ai-path/tb-io` | `@ai-path/tb-io` | CSV/TSV, XLSX read + plain/`writeStyledXlsx`, JSON, clipboard, `tableToPdf`. |
 | `@ai-path/tb-collab` | `@ai-path/tb-collab` | CRDT (LWW), fractional index keys, presence, transport. |
 | `@ai-path/tb-ai` | `@ai-path/tb-ai` | Provider-agnostic NL→formula/operation, smart fill, anomaly, etc. (MockProvider for tests). |
@@ -27,7 +27,7 @@ Monorepo (pnpm). Eight published packages:
 ## Install
 
 ```bash
-pnpm add @ai-path/tb-react @ai-path/tb-core @ai-path/tb-formula
+pnpm add @ai-path/tb-react@1 @ai-path/tb-core@1 @ai-path/tb-formula@1
 # add @ai-path/tb-io @ai-path/tb-data @ai-path/tb-ai @ai-path/tb-mcp @ai-path/tb-collab as needed
 ```
 
@@ -41,23 +41,26 @@ Peer deps: `react`/`react-dom` ≥ 18 (tested on 19). ESM + CJS are both shipped
 
 ```tsx
 'use client';
-import { useState } from 'react';
-import { LatticaGrid, useGridController } from '@ai-path/tb-react';
 import type { ColumnNode } from '@ai-path/tb-core';
+import { LatticaGrid, useGridController } from '@ai-path/tb-react';
 
 const columns: ColumnNode[] = [
-  { headerName: 'Item', field: 'item', width: 180, type: 'text' },
-  { headerName: 'Qty', field: 'qty', width: 80, type: 'number', align: 'right' },
-  { headerName: 'Total', field: 'total', width: 120, type: 'number', format: '#,##0' },
+  { field: 'code', headerName: 'Code', type: 'text', preserveText: true },
+  { headerName: 'Order', children: [
+    { field: 'due', headerName: 'Due', type: 'date' },
+    { field: 'amount', headerName: 'Amount', type: 'number', format: '#,##0' },
+  ] },
+];
+const rows = [
+  { code: '007', due: '2027-02-03', amount: 1250 },
+  { code: '012', due: '2027-01-14', amount: 840 },
 ];
 
-export default function Demo() {
-  const controller = useGridController({ rowCount: 1, colCount: 1 });
-  const [rows] = useState([
-    { item: 'Apple', qty: 3, total: '=B1*100' },
-    { item: 'Pear', qty: 2, total: '=B2*120' },
-  ]);
-  return <LatticaGrid controller={controller} rows={rows} columns={columns} width={800} height={480} />;
+export default function Orders() {
+  const controller = useGridController({ rowCount: 0, colCount: 0, formulaPolicy: 'literal' });
+  return <LatticaGrid controller={controller} rows={rows} columns={columns}
+    width={680} bodyScroll={{ maxVisibleRows: 8 }}
+    columnSizing={{ rules: { code: 'code', due: 'date', amount: 'amount' } }} />;
 }
 ```
 
@@ -98,12 +101,47 @@ ARIA labels are also stable for interactive chrome:
 `filter column N`, `sort column N`, `toggle row group N`, and column-settings
 visibility labels (`Show <column>`). Treat changes to these strings as breaking.
 
-## The coordinate model (important)
+## Coordinate model
 
-The grid distinguishes **visual** (what the user sees, after sort/filter/move/hide)
-from **physical** (storage) indices. Public `GridController` methods take **visual**
-indices and map internally. When you need the data-row behind a visual row, use
-`controller.getPhysicalRow(visualRow)`. Formulas operate on **physical** A1 cells.
+Use visual row and column positions for selection, `getDisplay`, `setCellText`,
+`applyViewQuery` and the sort and filter actions. After movement, hiding or
+filtering, `getPhysicalRow` and `getPhysicalCol` map to storage coordinates.
+Formula references, `cellMeta`, `displayValue`, `setColumnWidth` and
+`setColumnVisible` use physical positions. Use stable application keys for
+asynchronous actions. Keep `rowControls.keys` in physical order, including
+filtered-out records.
+
+## Version 1 defaults
+
+Read the [migration guide](docs/USAGE.md#upgrading-from-0x) before changing
+an existing grid.
+
+- Choose `formulaPolicy: 'literal'` before loading external text. The default
+  `'allow'` evaluates leading `=` in cell content. Keep explicit evaluation
+  and name definitions restricted to trusted, isolated engines.
+- Display paste starts at the selection's top left and preserves unchanged
+  labels. In `parsePaste` return `null` to reject and `''` to clear.
+  `copySelection()` returns unescaped displayed text. For external clipboard
+  output use `toClipboardText` or `toClipboardHtml`. Reserve `'edit'` for
+  trusted exchanges of original input.
+- `copyPolicy` on a leaf can limit transfers even in edit mode. Use
+  `onPastePreview`, `planPaste`, `retryPaste` and `applyPastePlan` when an
+  input needs review. Keep the server transaction separate and revalidate
+  stable keys, permissions and revisions before committing.
+- `filterable` and `sortable` default to true. A false at grid or leaf level
+  disables that UI operation. Icon visibility controls only the icon.
+  `allowRawTextFilter` defaults to false. Authorize fields and records on
+  the server before sending them to the client.
+- Use `TaibleGroup` with independent controllers and stable panel IDs.
+  Choose `wrap`, `joined`, `stack` or `tabs`. Use `bodyScroll={{ maxVisibleRows: 8 }}`
+  to scroll the body while keeping headers and summaries in place.
+  `TaibleTable` provides key-based selection and row action requests.
+- Use `TaibleDesignPanel` with `GridDesign` and `useDesignTheme`.
+  Save only validated appearance settings with `serializeDesign` and
+  `deserializeDesign`. Confirm operations and persist edits in the host.
+- When opening a dialog from `onCellClick`, move focus into it or call
+  `event.preventDefault()` on the second argument to suppress subsequent
+  grid focus and drag initiation. An actionable link still fires `onCellAction`.
 
 ## GridController — the headless API (most-used)
 
@@ -122,7 +160,7 @@ setRecords(records, fields, opts)     // record → matrix helper used by <Latti
 selection.setActive({row,col}); selection.extendTo({row,col})
 beginEdit/updateDraft/commitEdit/cancelEdit
 on('cellcommit', e => ...)             // source + raw prev/next cell changes
-copySelection(): string[][]; paste(matrix); deleteSelection()
+copySelection(mode?): string[][]; paste(matrix, mode?); deleteSelection() // 'display' (default) or 'edit'
 undoLast(); redoLast()
 
 // columns
@@ -139,6 +177,10 @@ moveColumn(fromVisual, toVisual)
 
 // sort / filter / find
 toggleSort(col, additive?)             // none→asc→desc→none
+applyViewQuery({ filters, sort })     // atomic visual column updates
+applyFieldViewQuery({ filters, sort }) // stable field names after column moves
+setColumnAutoFilter(col, filter)       // null clears, {values:[]} matches nothing
+clearFilters(); clearSort(); reapplyView()
 setColumnFilter(col, conditions[])     // {kind:'gt',value} | {kind:'equals',value} | 'in' | 'contains' …
 columnFacets(col); setColumnSetFilter(col, values[]) // Excel-style value picker
 clearView()
@@ -233,8 +275,15 @@ gridRef.current?.scrollCellIntoView(20, 3);
 const viewportRect = gridRef.current?.getCellClientRect(20, 3);
 ```
 
-**Faceted filter / hide / move** — UI is built in (`▽` header button, header context menu),
-or drive headlessly via `setColumnSetFilter` / `hideColumn` / `moveColumn`.
+**Sort, filter and move**
+
+Open a header menu with its triangle or Alt + Down. Conditions on different
+columns intersect. Value counts reflect other filters. Rank and average
+comparisons use the full numeric column. A style priority includes matching
+empty cells. Host code can submit one `applyFieldViewQuery` with `filters`
+and a complete `sort` list. Omit `sort` to preserve the current order.
+Only use `replaceFilters: true` if clearing unspecified filters, including
+hidden and restricted columns, is intentional.
 
 **Pivot table**
 ```ts
@@ -289,25 +338,19 @@ number inputs for physical column widths, plus a reset button. Props:
 `controller` (required), `columns`, `theme`, `showVisibility` (default `true`),
 `showWidths` (default `false`), and `title` (default `Columns`).
 
-**View-state persistence (per-user / org-wide)**
-```tsx
-import { deserializeState, serializeState } from '@ai-path/tb-core';
-const controller = useGridController({ rowCount: 1000, colCount: 20 });
-useEffect(() => {
-  if (orgDefaultJson) controller.applyViewState(deserializeState(orgDefaultJson));
-  const saved = localStorage.getItem(`lattica:view:${userId}`);
-  if (saved) controller.applyViewState(deserializeState(saved));
-}, [controller, orgDefaultJson, userId]);
-<LatticaGrid
-  controller={controller}
-  onViewStateChange={(s) => localStorage.setItem(`lattica:view:${userId}`, serializeState(s))}
-/>
-```
+**View-state persistence**
+
+`controller.captureViewState()` includes hidden row positions and compatible
+simple sort keys. Advanced orders serialize as an empty sort list. Use
+`serializeState` and `deserializeState` only for an authorized, viewer-specific
+dataset and revision. Do not automatically store filter inputs, searchable
+values or custom lists. Recheck the scope and the data version before
+`controller.applyViewState`. A shared appearance can use `GridDesign` alone.
 
 **Export**
 ```ts
 import { serializeDelimited, matrixToXlsx, writeStyledXlsx, tableToPdf } from '@ai-path/tb-io';
-serializeDelimited(rows);                 // CSV (string)
+serializeDelimited(rows, { protectFormulas: true }); // CSV for a spreadsheet
 matrixToXlsx(rows, 'Sheet1');             // Uint8Array (values)
 writeStyledXlsx({ sheets:[{ name:'S', rows: styledCells, merges }] }); // numFmt/fills/bold/merge
 tableToPdf(rows, { title:'Report' });     // Uint8Array (PDF, Latin-1)
@@ -329,14 +372,29 @@ column widths, displayed values, and column alignment) and returns a plain React
 `<table>` element for `renderToStaticMarkup`, SSR, or browser printing.
 
 **Async / server-side rows**
-```ts
-import { AsyncRowModel } from '@ai-path/tb-data';
-const m = new AsyncRowModel({ blockSize: 50, fetcher: (offset, limit) => fetchPage(offset, limit) });
-await m.ensureRange(start, end); m.getRow(i); m.getTotal(); m.subscribe(rerender);
-```
 
-**AI (provider-agnostic)** — pass any provider; tests use `MockProvider`.
-**MCP** — `createGridTools(engine)` + `ToolDispatcher` expose get/set/range/evaluate/define_name.
+Pair a dedicated `AsyncRowModel` with `TaibleAsyncGrid`. Set `maxConcurrent`,
+`maxCachedBlocks` and `maxQueuedBlocks` explicitly for a remote source.
+The fetcher receives an optional abort signal. Change `queryKey` on changes
+to the server query or access scope.
+
+**AI, collaboration and grid tools**
+
+- `proposeTable` receives a request and a scope of public IDs and choices.
+  Keep row values and rule definitions out of both. For named views expose
+  only `choices.viewPreset`. Show `previewTableProposal(...).changes` and
+  confirm with current scope and settings. Check current permissions and
+  resolve the rule on the host before applying it.
+- Use `TableApproval` for single-use decisions tied to actor, document,
+  scope and version. `TableAdvisor` can send rows only through designated
+  provider routes. Register the permitted columns and charge on the server.
+- `WorkflowRunner.run` requires explicit synchronous approval. Use `runAsync`
+  for asynchronous steps. Defaults redact audit details and stop on rejection.
+- `createGridTools(engine)` exposes only `get_cell` and `get_range` by default.
+  Recheck permission on every call. Restrict formula tools to isolated engines.
+- Use `CollabSession` methods to change shared data. Authenticate sites and
+  authorize every message at the relay. Keep each document scoped and call
+  `leave()` on disconnect.
 
 ## Conventions & gotchas
 
@@ -348,18 +406,14 @@ await m.ensureRange(start, end); m.getRow(i); m.getTotal(); m.subscribe(rerender
   the spill (`#SPILL!`).
 - **Errors are values** — `getValue` returns `'#DIV/0!'`-style strings; the engine
   returns `FormulaError` objects (use `FormulaError.is(x)`).
-- **No runtime deps** in core/io (self-built ZIP/deflate/PDF). Keep it that way.
+- **No external runtime dependencies** in core or io. The io package depends on core.
 - **PDF** uses Helvetica/WinAnsi; non-Latin-1 chars become `?` (no font embedding).
 
 ## SSR/Next.js: dynamic import not required (server-safe import guaranteed)
 
 `@ai-path/tb-react` must import and server-render in Next.js App Router without `next/dynamic({ ssr: false })`; keep browser globals in effects/event handlers or behind `typeof` guards, and preserve the node-environment SSR test.
 
-## Manufacturing-report features (tayca batch, 2026-07-05)
-
-Ten additive features shipped for the Handsontable-replacement requirements in
-`docs/PRODUCT_REQUIREMENTS_TAYCA.md` (PRs #58–#68). All are opt-in and
-backward compatible.
+## Report layout and input
 
 ### Time & elapsed input (`time` options, `elapsed` type)
 
@@ -411,7 +465,10 @@ controller.getBaseHeaderHeight();  // pre-expansion base
 // or controller.setDisplayOverride(fn) / setDisplayOverride(null) to clear
 ```
 
-Painted text only — stored values, edit text, and copy output are untouched.
+The default `clipboardMode="display"` copies formatted text including
+`displayValue` overrides. The grid protects formula-like labels when writing
+to an external spreadsheet. Stored values and edit text stay unchanged.
+Use `clipboardMode="edit"` only for trusted formulas and original input.
 
 ### Navigation / selection / undo / context-menu config
 
@@ -516,10 +573,7 @@ controller.setColumnType(6, 'bar');
 // Spans merged ranges; malformed JSON falls back to plain text. Drag-to-resize is future work.
 ```
 
-## P0 batch — Handsontable-replacement critical APIs (2026-07-05)
-
-Eight additive features completing the tayca P0 requirements
-(`docs/PRODUCT_REQUIREMENTS_TAYCA.md`, PRs #70–#77).
+## Cell behavior and layout
 
 ### Cell-level meta layer (`cells()` equivalent)
 
@@ -533,8 +587,8 @@ const pending = new Map<string, true>(); // "row:col" (physical)
 // pending.set('3:2', true); controller.refreshCellMeta();  // explicit repaint
 ```
 
-`CellMeta = { background?, color?, fontWeight?, readOnly? }`, physical
-coordinates, re-evaluated every scene build (no flicker by construction).
+`CellMeta` includes `background`, `color`, `fontWeight`, `readOnly`, `cellPadding` and `verticalAlign`.
+It uses physical coordinates and is re-evaluated for each scene.
 Style priority: read-only theme background < conditional format / search /
 validation < **cellMeta** < selection/active chrome. `readOnly` ORs with
 `setCellReadOnly` / `setColumnEditable`.
@@ -609,9 +663,13 @@ controller.removeRow(3);
 
 - Tests: **Vitest**, unit tests next to source (`foo.ts` → `foo.test.ts`).
   **100% coverage is mandatory** (lines/branches/functions/statements) — `vitest.config.ts`
-  enforces it. Unreachable defensive branches use `/* v8 ignore next -- reason */`.
-- Gate before commit: `npx vitest run --coverage` (100%), `npx eslint .` (0),
-  `pnpm run typecheck`, `pnpm run build` — all clean.
+  enforces it. Exercise failure paths and leave coverage thresholds intact.
+- Gate before commit: `pnpm run build`, `pnpm exec vitest run --coverage` (100%),
+  `pnpm run lint`, `pnpm run typecheck`, `pnpm run docs:build` and
+  `node examples/playground/verify-consumption.mjs`.
+- Before releasing, run `pnpm run test:release` and the isolated archive
+  checks in [BUILD.md](BUILD.md). Verify both module formats and the previous
+  consumer contract from the same archives.
 - One feature = one PR; keep `docs/PROGRESS.md` updated.
 - Demo app: `examples/playground` (Next.js). `pnpm --filter ./examples/playground dev`.
 - E2E: Playwright specs in `e2e/` (`*.spec.ts`, kept out of the coverage glob).

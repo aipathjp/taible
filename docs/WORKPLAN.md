@@ -6,7 +6,7 @@
 
 - 関連: [`ARCHITECTURE.md`](ARCHITECTURE.md) / [`RESEARCH.md`](RESEARCH.md)
 - 現状 (2026-06-08 実測): core / data / formula / react / io / collab / ai / mcp の **8 パッケージ実装済**・**1,955 テスト (108 ファイル) 全パス**・カバレッジ閾値 **100%** (vitest.config thresholds)
-- 公開: https://github.com/aipathjp/taible (MIT・クリーンルーム) / デモ: https://lattica-demo.vercel.app
+- 公開: https://github.com/aipathjp/taible (1.0.0 以降の公開版は GPL-3.0-only) / デモ: https://lattica-demo.vercel.app
 
 ---
 
@@ -78,7 +78,7 @@
 ## 0. 全体方針（全 Phase 共通の絶対ルール）
 
 1. **クリーンルーム維持** — Handsontable / AG Grid / HyperFormula のソースは参照しない。公開仕様・自前設計のみ。
-2. **コピーレフト依存ゼロ** — ランタイム依存は原則ゼロ。AI 層のみ provider SDK を許容（MIT/Apache のみ）。
+2. **外部依存を最小化**。公開版は GPL-3.0-only とし、外部ライブラリの利用条件を別途確認する。
 3. **カバレッジ 98% 必達** — 全パッケージ Vitest。重いロジックは純粋関数へ寄せて単体テスト可能に保つ。DOM/canvas は happy-dom + モック。E2E は Playwright（Phase 18 で導入）。
 4. **1 Phase = 1 PR = 1 機能** — レビュー可能粒度。大機能は子 Phase に分割。`feat(scope): ...` / `Co-Authored-By` トレーラ。
 5. **依存方向は一方向**（core 最下層）。新パッケージも DAG を崩さない。

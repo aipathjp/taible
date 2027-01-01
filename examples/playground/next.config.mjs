@@ -10,6 +10,7 @@ const nextConfig = {
     '@ai-path/tb-react',
     '@ai-path/tb-io',
     '@ai-path/tb-collab',
+    '@ai-path/tb-mcp',
     '@ai-path/tb-ai',
   ],
 };

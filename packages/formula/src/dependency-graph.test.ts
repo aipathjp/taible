@@ -62,7 +62,7 @@ describe('collectAffected', () => {
   it('handles multiple seeds and shared dependents without duplication', () => {
     const g = new DependencyGraph();
     g.setPrecedents('C', ['A', 'B']);
-    const affected = g.collectAffected(['A', 'B']);
+    const affected = g.collectAffected(['A', 'B', 'A']);
     expect([...affected].sort()).toEqual(['A', 'B', 'C']);
   });
 });

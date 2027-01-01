@@ -10,7 +10,7 @@ the package.
 ## Install
 
 ```sh
-pnpm add @ai-path/tb-formula
+pnpm add @ai-path/tb-formula@1
 ```
 
 ## API overview
@@ -32,6 +32,27 @@ engine.setContent({ row: 2, col: 0 }, '=SUM(A1:A2)');
 engine.getValue({ row: 2, col: 0 });   // 30
 engine.getContent({ row: 2, col: 0 }); // '=SUM(A1:A2)'
 ```
+
+### Selecting a cell input policy
+
+```ts
+import { SheetEngine } from '@ai-path/tb-formula';
+
+const cell = { row: 0, col: 0 };
+const imported = new SheetEngine({ formulaPolicy: 'literal' });
+imported.setContent(cell, '=1+2');
+imported.getValue(cell); // '=1+2'
+
+const trusted = new SheetEngine();
+trusted.setContent(cell, 10);
+trusted.setContent({ row: 1, col: 0 }, '=A1*2');
+trusted.getValue({ row: 1, col: 0 }); // 20
+```
+
+Choose the policy when constructing the engine. The default is `'allow'`.
+`'literal'` prevents evaluation of incoming cell strings. Explicit calls
+such as `evaluateFormula` and `defineName` remain available. Restrict
+those calls to trusted callers and isolate the data in each engine.
 
 ### Named ranges & ad-hoc evaluation
 
@@ -72,3 +93,12 @@ import { a1ToR1C1, FormulaError } from '@ai-path/tb-formula';
 a1ToR1C1('B3'); // 'R3C2'
 FormulaError.is(engine.getValue({ row: 0, col: 0 }));
 ```
+
+## License
+
+The public release is [GPL-3.0-only](https://github.com/aipathjp/taible/blob/main/LICENSE)
+as of version 1.0.0. AI-Path, Inc. may grant a named recipient separate
+written terms for rights it can license. This package grants no such permission.
+See the [notice](https://github.com/aipathjp/taible/blob/main/NOTICE) for the scope
+of earlier licenses and third-party rights. Each archive includes a source
+workspace and [build instructions](https://github.com/aipathjp/taible/blob/main/BUILD.md).

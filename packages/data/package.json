@@ -1,6 +1,6 @@
 {
   "name": "@ai-path/tb-data",
-  "version": "0.3.0",
+  "version": "1.0.0",
   "description": "Index mapping (physical<->visual) and data-source binding for Taible: the foundation for hiding, moving, sorting, filtering, trimming, and grouping.",
   "homepage": "https://github.com/aipathjp/taible#readme",
   "bugs": {
@@ -8,15 +8,13 @@
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/aipathjp/taible.git",
+    "url": "git+https://github.com/aipathjp/taible.git",
     "directory": "packages/data"
   },
-  "license": "MIT",
+  "license": "GPL-3.0-only",
   "type": "module",
   "sideEffects": false,
-  "files": [
-    "dist"
-  ],
+  "files": ["dist", "source", "LICENSE", "LICENSES", "NOTICE", "BUILD.md"],
   "main": "./dist/index.cjs",
   "module": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -29,12 +27,15 @@
   },
   "scripts": {
     "build": "tsup",
+    "prepack": "pnpm run build && node ../../scripts/stage-package.mjs",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
     "@ai-path/tb-core": "workspace:*"
   },
   "publishConfig": {
+    "directory": "dist/package",
+    "linkDirectory": false,
     "access": "public",
     "provenance": true
   }

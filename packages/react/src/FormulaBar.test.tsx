@@ -36,6 +36,21 @@ describe('LatticaFormulaBar', () => {
     expect(nameBox().value).toBe('A2');
   });
 
+  it('keeps the draft through a grid update and does not commit a second time on blur', () => {
+    const c = setup();
+    const f = formula();
+    act(() => f.focus());
+    fireEvent.change(f, { target: { value: '=B1*2' } });
+    act(() => c.setCellText(0, 1, '4'));
+    expect(f.value).toBe('=B1*2');
+    fireEvent.keyDown(f, { key: 'Enter' });
+    act(() => f.blur());
+    expect(c.getDisplay(0, 0)).toBe('8');
+    expect(c.getEditText(1, 0)).toBe('');
+    act(() => c.undoLast());
+    expect(c.getEditText(0, 0)).toBe('=1+2');
+  });
+
   it('commits on blur', () => {
     const c = setup();
     const f = formula();
