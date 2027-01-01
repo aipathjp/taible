@@ -8,6 +8,7 @@
 import type { ChartLayout } from '@ai-path/tb-core';
 import type { GridTheme } from './theme.js';
 import type { Canvas2D } from './painter.js';
+import { canvasMeasurer, wrapLineHeight } from './measure.js';
 
 export interface ChartPaintOptions {
   width: number;
@@ -22,14 +23,22 @@ export function paintChart(
   theme: GridTheme,
   options: ChartPaintOptions,
 ): void {
+  paintWithLegend(ctx, layout, theme, options);
+}
+
+export function paintWithLegend(
+  ctx: Canvas2D,
+  layout: ChartLayout,
+  theme: GridTheme,
+  options: ChartPaintOptions,
+  legend?: ReturnType<typeof positionLegend>,
+) {
   const dpr = options.dpr ?? 1;
   ctx.save();
-  /* v8 ignore start -- DPR scaling is environment glue, exercised via paintScene */
   const scalable = ctx as Canvas2D & { scale?: (x: number, y: number) => void };
   if (dpr !== 1 && typeof scalable.scale === 'function') {
     scalable.scale(dpr, dpr);
   }
-  /* v8 ignore stop */
 
   ctx.fillStyle = theme.background;
   ctx.clearRect(0, 0, options.width, options.height);
@@ -62,7 +71,8 @@ export function paintChart(
     }
   }
 
-  paintLegend(ctx, layout, theme, options.width);
+  paintLegend(ctx, layout, theme,
+    legend ?? positionLegend(ctx, layout.legend.map(item => item.label), theme, options.width, layout.plot.x));
   // Plot border (skipped for pie, which has no rectangular plot).
   if (layout.kind !== 'pie') {
     ctx.strokeStyle = theme.gridLineColor;
@@ -113,21 +123,38 @@ function paintPie(ctx: Canvas2D, layout: ChartLayout, theme: GridTheme): void {
   }
 }
 
-function paintLegend(ctx: Canvas2D, layout: ChartLayout, theme: GridTheme, width: number): void {
-  ctx.textAlign = 'left';
-  let x = layout.plot.x;
-  const y = 6;
-  const swatch = 8;
-  for (const item of layout.legend) {
-    ctx.fillStyle = item.color;
-    ctx.fillRect(x, y - swatch / 2, swatch, swatch);
-    ctx.fillStyle = theme.headerTextColor;
-    ctx.fillText(item.label, x + swatch + 3, y);
-    x += swatch + 3 + item.label.length * 7 + 10;
-    /* v8 ignore start -- defensive wrap guard for very wide legends */
-    if (x > width) {
-      x = layout.plot.x;
+/** Keep legend rows and the inset reserved by the React component in sync.
+ * Minimal recording contexts can omit text measurement. */
+export function positionLegend(
+  ctx: Canvas2D, labels: readonly string[], theme: GridTheme, width: number, left: number,
+) {
+  const font = `${theme.fontSize}px ${theme.fontFamily}`;
+  const measure = canvasMeasurer(ctx);
+  const lineHeight = Math.max(12, wrapLineHeight(theme.fontSize));
+  let x = left;
+  let y = lineHeight / 2;
+  const positions = labels.map(label => {
+    const itemWidth = 11 + (measure?.(label, font) ?? label.length * 7);
+    if (x > left && x + itemWidth > width) {
+      x = left;
+      y += lineHeight;
     }
-    /* v8 ignore stop */
-  }
+    const position = { x, y };
+    x += itemWidth + 10;
+    return position;
+  });
+  return { positions, height: labels.length ? y + lineHeight / 2 : 0 };
+}
+
+function paintLegend(
+  ctx: Canvas2D, layout: ChartLayout, theme: GridTheme, { positions }: ReturnType<typeof positionLegend>,
+): void {
+  ctx.textAlign = 'left';
+  layout.legend.forEach((item, index) => {
+    const { x, y } = positions[index]!;
+    ctx.fillStyle = item.color;
+    ctx.fillRect(x, y - 4, 8, 8);
+    ctx.fillStyle = theme.headerTextColor;
+    ctx.fillText(item.label, x + 11, y);
+  });
 }

@@ -5,7 +5,7 @@
  * scroll). Clamped to the valid scroll range.
  */
 
-import { maxScroll, summaryBandHeight, type GridGeometry } from './geometry.js';
+import { maxScroll, summaryBandHeight, type GridGeometry, type Rect } from './geometry.js';
 
 export interface ScrollOffset {
   left: number;
@@ -24,13 +24,13 @@ function axis(
   if (offset < frozenExtent) {
     return Math.min(scroll, max);
   }
-  const visibleStart = scroll;
-  const visibleEnd = scroll + Math.max(0, viewport - frozenExtent);
+  const visibleStart = scroll + frozenExtent;
+  const visibleEnd = scroll + viewport;
   let next = scroll;
   if (offset < visibleStart) {
-    next = offset;
+    next = offset - frozenExtent;
   } else if (offset + size > visibleEnd) {
-    next = offset + size - Math.max(0, viewport - frozenExtent);
+    next = offset + size - viewport;
   }
   return Math.max(0, Math.min(next, max));
 }
@@ -43,25 +43,40 @@ export function scrollToCell(
   row: number,
   col: number,
 ): ScrollOffset {
+  return scrollToTarget(geom, scroll, clientWidth, clientHeight, row, col);
+}
+
+/** @internal Editors can span multiple cells. Keep the leading edge visible
+ * when the field is wider or taller than the unfrozen viewport. */
+export function scrollToTarget(
+  geom: GridGeometry,
+  scroll: ScrollOffset,
+  clientWidth: number,
+  clientHeight: number,
+  row: number,
+  col: number,
+  editor?: Pick<Rect, 'width' | 'height'>,
+): ScrollOffset {
   const { maxLeft, maxTop } = maxScroll(geom, clientWidth, clientHeight);
   const frozenW = geom.colSizes.getOffset(Math.min(geom.frozenCols, geom.colSizes.getCount()));
   const frozenH = geom.rowSizes.getOffset(Math.min(geom.frozenRows, geom.rowSizes.getCount()));
+  const width = clientWidth - geom.rowHeaderWidth;
+  // The summary band covers the bottom edge of the body.
+  const height = clientHeight - geom.colHeaderHeight - summaryBandHeight(geom);
   return {
     left: axis(
       geom.colSizes.getOffset(col),
-      geom.colSizes.getSize(col),
+      editor ? Math.min(editor.width, Math.max(0, width - frozenW)) : geom.colSizes.getSize(col),
       scroll.left,
-      clientWidth - geom.rowHeaderWidth,
+      width,
       frozenW,
       maxLeft,
     ),
     top: axis(
       geom.rowSizes.getOffset(row),
-      geom.rowSizes.getSize(row),
+      editor ? Math.min(editor.height, Math.max(0, height - frozenH)) : geom.rowSizes.getSize(row),
       scroll.top,
-      // The pinned summary band covers the viewport's bottom edge, so target
-      // cells must land above it.
-      clientHeight - geom.colHeaderHeight - summaryBandHeight(geom),
+      height,
       frozenH,
       maxTop,
     ),

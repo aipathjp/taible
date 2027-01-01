@@ -5,6 +5,9 @@
  * consumes a Scene; tests assert on the Scene directly.
  */
 
+import type { CellMeta } from './controller.js';
+import type { CellTextLayout } from './cell-layout.js';
+import { resolveOverscan } from './performance.js';
 import {
   computeVisibleWindow,
   type SelectionModel,
@@ -27,6 +30,8 @@ export interface CellPaint {
   type?: string;
   /** Horizontal alignment for the cell content. */
   align?: 'left' | 'center' | 'right';
+  /** Placement resolved for this visual cell, including physical metadata. */
+  textLayout?: CellTextLayout;
   /** Raw value (for renderers like checkbox that read the value, not text). */
   value?: unknown;
   /** Conditional-format style for this cell, if any. */
@@ -90,10 +95,11 @@ export interface BuildSceneParams {
    *  cell style: it overrides conditional-format, search, validation, and
    *  visual-rule styles, but stays below the selection tint and the active
    *  border (both painted later, over the cell background). */
-  getCellMeta?: (
-    row: number,
-    col: number,
-  ) => { background?: string; color?: string; fontWeight?: 'bold' | 'normal' } | null;
+  getCellMeta?: (row: number, col: number) => CellMeta | null;
+  /** Reuse the same metadata snapshot for text placement and styling. */
+  getTextLayout?: (row: number, col: number, meta: CellMeta | null) => CellTextLayout | undefined;
+  /** Footer text inherits column placement, never a data row's metadata. */
+  getSummaryTextLayout?: (col: number) => CellTextLayout | undefined;
   /** Visual conditional-format accessor (color scale / data bar / icon set). */
   getVisual?: (row: number, col: number) => CellVisual | null;
   /** Sparkline accessor; receives the cell size for layout. */
@@ -139,15 +145,17 @@ export function visibleIndices(
   return indices;
 }
 
-export function buildScene(params: BuildSceneParams): Scene {
-  const { geom, scrollLeft, scrollTop, clientWidth, clientHeight, selection, getDisplay } = params;
-  const overscan = params.overscan ?? 2;
-  const hideSelection = params.hideSelection ?? false;
+export type SceneViewport = Pick<BuildSceneParams,
+  'geom' | 'scrollLeft' | 'scrollTop' | 'clientWidth' | 'clientHeight' | 'overscan'>;
 
+/** Headers and detail strips need indices, not a pass over the cells. */
+export function sceneWindow(params: SceneViewport) {
+  const { geom, scrollLeft, scrollTop, clientWidth, clientHeight } = params;
+  const overscan = resolveOverscan(params.overscan);
   const visibleRows = visibleIndices(
     geom.rowSizes,
     scrollTop,
-    Math.max(0, clientHeight - geom.colHeaderHeight),
+    Math.max(0, clientHeight - geom.colHeaderHeight - summaryBandHeight(geom)),
     geom.frozenRows,
     overscan,
   );
@@ -158,7 +166,43 @@ export function buildScene(params: BuildSceneParams): Scene {
     geom.frozenCols,
     overscan,
   );
+  return { visibleRows, visibleCols };
+}
 
+/** Canvas and registered DOM cells must share the exact same merge fragment. */
+export function sceneCellRect(
+  viewport: SceneViewport, index: number, col: number, merge: MergeArea | null,
+): Rect | null {
+  const { geom, scrollLeft, scrollTop, clientHeight } = viewport;
+  if (!merge) return cellRect(geom, scrollLeft, scrollTop, index, col);
+  const row = merge.row;
+  if ('grouped' in merge) {
+    // A group's anchor may be far away. Center it within its visible fragment.
+    const pinned = row < geom.frozenRows;
+    const inset = pinned ? 0 : geom.rowSizes.getOffset(geom.frozenRows);
+    const first = pinned ? row : geom.rowSizes.getIndexAt(scrollTop + inset);
+    if (index !== Math.max(row, first)) return null;
+    const rect = cellRect(geom, scrollLeft, scrollTop, row, col);
+    const end = rect.y + geom.rowSizes.getOffset(row + merge.rowspan) - geom.rowSizes.getOffset(row);
+    rect.y = Math.max(rect.y, geom.colHeaderHeight + inset);
+    rect.height = Math.max(0, Math.min(end, clientHeight - summaryBandHeight(geom)) - rect.y);
+    return rect;
+  }
+  if (row !== index || merge.col !== col) return null;
+  const rect = cellRect(geom, scrollLeft, scrollTop, row, col);
+  rect.width = spanSize(geom.colSizes, col, merge.colspan);
+  rect.height = spanSize(geom.rowSizes, row, merge.rowspan);
+  return rect;
+}
+
+export function buildScene(params: BuildSceneParams): Scene {
+  return buildPaintScene(params, wrapText);
+}
+
+export function buildPaintScene(params: BuildSceneParams, wrap: typeof wrapText): Scene {
+  const { geom, selection, getDisplay } = params;
+  const { visibleRows, visibleCols } = sceneWindow(params);
+  const hideSelection = params.hideSelection ?? false;
   const cells: CellPaint[] = [];
   let activeRect: Rect | null = null;
   const state = selection.getState();
@@ -175,19 +219,15 @@ export function buildScene(params: BuildSceneParams): Scene {
         }
       : null;
 
-  for (const row of visibleRows) {
+  for (const index of visibleRows) {
     for (const col of visibleCols) {
-      const merge = params.getMerge?.(row, col) ?? null;
-      // Skip cells covered by a merge (only the anchor is painted).
-      if (merge !== null && (merge.row !== row || merge.col !== col)) {
-        continue;
-      }
-      const rect = cellRect(geom, scrollLeft, scrollTop, row, col);
-      if (merge !== null) {
-        rect.width = spanSize(geom.colSizes, merge.col, merge.colspan);
-        rect.height = spanSize(geom.rowSizes, merge.row, merge.rowspan);
-      }
-      const active = !hideSelection && selection.isActive({ row, col });
+      const merge = params.getMerge?.(index, col) ?? null;
+      const rect = sceneCellRect(params, index, col, merge);
+      if (!rect) continue;
+      const row = merge?.row ?? index;
+      const active = !hideSelection && (merge && 'grouped' in merge
+        ? state.active.col === col && state.active.row >= row && state.active.row < row + merge.rowspan
+        : selection.isActive({ row, col }));
       const visual = params.getVisual?.(row, col) ?? null;
       const baseStyle = params.getBaseStyle?.(row, col) ?? null;
       const explicitStyle = params.getCfStyle?.(row, col) ?? null;
@@ -216,6 +256,7 @@ export function buildScene(params: BuildSceneParams): Scene {
         active,
         type: params.getType?.(row, col),
         align: params.getAlign?.(row, col),
+        textLayout: params.getTextLayout?.(row, col, meta),
         value: params.getValue?.(row, col),
         cfStyle,
         fontWeight: meta?.fontWeight,
@@ -241,14 +282,16 @@ export function buildScene(params: BuildSceneParams): Scene {
         cell.text !== '' &&
         wrapCtx.getWrap(row, col)
       ) {
-        const maxWidth = Math.max(1, rect.width - wrapCtx.padX * 2);
-        const lines = wrapText(cell.text, maxWidth, wrapCtx.font, wrapCtx.measure);
+        const pad = cell.textLayout;
+        const maxWidth = Math.max(1, rect.width - (pad ? pad.left + pad.right : wrapCtx.padX * 2));
+        const font = cell.fontWeight === 'bold' ? 'bold ' + wrapCtx.font : wrapCtx.font;
+        const lines = wrap(cell.text, maxWidth, font, wrapCtx.measure);
         if (lines.length > 1) {
           cell.lines = lines;
         }
       }
       cells.push(cell);
-      if (active && state.active.row === row && state.active.col === col) {
+      if (active) {
         activeRect = rect;
       }
     }
@@ -293,6 +336,7 @@ function buildSummaryCells(params: BuildSceneParams, visibleCols: number[]): Cel
         selected: false,
         active: false,
         align: params.getAlign?.(0, col),
+        textLayout: params.getSummaryTextLayout?.(col),
         summary: true,
         frozen: col < geom.frozenCols,
       });

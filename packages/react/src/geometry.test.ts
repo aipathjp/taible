@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { SizeManager } from '@ai-path/tb-core';
 import {
   columnX,
@@ -245,5 +245,50 @@ describe('layoutSignature', () => {
     expect(layoutSignature(geom({ rowSizes: shrunk }), 0, 0, 400, 200)).not.toBe(
       layoutSignature(geom(), 0, 0, 400, 200),
     );
+  });
+});
+
+describe('variable dimensions in a scrolling viewport', () => {
+  it('reuses both axis keys during scrolling, rebuilding only a changed axis', () => {
+    const g = geom();
+    g.rowSizes.setSize(2, 30);
+    g.rowSizes.setSize(1, 10);
+    const base = layoutSignature(g, 0, 0, 80, 60);
+    expect(base).toBe('0;0;80;60;40;20;0;0;0;100*2000|1:10,2:30;50*2500|');
+    const rowTotals = vi.spyOn(g.rowSizes, 'getTotalSize');
+    const colTotals = vi.spyOn(g.colSizes, 'getTotalSize');
+    const snapshots = vi.spyOn(g.rowSizes, 'getOverrides');
+    for (let i = 1; i <= 100; i++) {
+      expect(layoutSignature(g, i, i, 80, 60)).not.toBe(base);
+    }
+    expect(rowTotals).not.toHaveBeenCalled();
+    expect(snapshots).not.toHaveBeenCalled();
+    g.rowSizes.setSize(2, 10);
+    g.rowSizes.setSize(1, 30);
+    expect(layoutSignature(g, 0, 0, 80, 60)).not.toBe(base);
+    expect(rowTotals).toHaveBeenCalledTimes(1);
+    expect(colTotals).not.toHaveBeenCalled();
+    const replacement = new SizeManager({ count: 100, defaultSize: 20 });
+    replacement.setSize(1, 10);
+    replacement.setSize(2, 30);
+    expect(layoutSignature({ ...g, rowSizes: replacement }, 0, 0, 80, 60)).toBe(base);
+  });
+
+  it('stops measuring frozen rows below a short viewport', () => {
+    const rowSizes = new SizeManager({ count: 100_000, defaultSize: 20 });
+    const offsets = vi.spyOn(rowSizes, 'getOffset');
+    const g = geom({ rowSizes, frozenRows: 100_000 });
+    expect(visibleRowStrips(g, 0, 60).map(strip => strip.row)).toEqual([0, 1]);
+    expect(offsets).toHaveBeenCalledTimes(3);
+  });
+
+  it('keeps the final fractional row and column reachable beside a narrow gutter and footer', () => {
+    const g = geom({ frozenRows: 1, summaryRows: 1, summaryRowHeight: 16.25 });
+    g.colSizes.setSize(49, 33.25);
+    g.rowSizes.setSize(99, 17.75);
+    const { maxLeft, maxTop } = maxScroll(g, 75, 87.75);
+    expect(hitTest(g, maxLeft, maxTop, 74.5, 71)).toEqual({ region: 'cell', row: 99, col: 49 });
+    expect(visibleRowStrips(g, maxTop, 87.75).at(-1)).toEqual({ row: 99, top: 53.75, height: 17.75 });
+    expect(rowStripRect(g, maxLeft, maxTop, 99, 75).width).toBe(35);
   });
 });

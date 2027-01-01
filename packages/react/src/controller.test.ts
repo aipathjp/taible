@@ -275,16 +275,14 @@ describe('delete / paste / copy', () => {
     expect(c.getDisplay(1, 1)).toBe('d-overflow');
   });
 
-  it('copies the selection bounding box as edit text', () => {
+  it('copies displayed values by default and formulas in edit mode', () => {
     const c = make();
     c.setCellText(0, 0, '1');
     c.setCellText(1, 1, '=1+1');
     c.selection.setActive({ row: 0, col: 0 });
     c.selection.extendTo({ row: 1, col: 1 });
-    expect(c.copySelection()).toEqual([
-      ['1', ''],
-      ['', '=1+1'],
-    ]);
+    expect(c.copySelection()).toEqual([['1', ''], ['', '2']]);
+    expect(c.copySelection('edit')).toEqual([['1', ''], ['', '=1+1']]);
   });
 });
 
@@ -1706,7 +1704,7 @@ describe('column wrap & autoSizeRows', () => {
 });
 
 describe('display override', () => {
-  it('replaces the painted text only — value, edit text, and copy are untouched', () => {
+  it('replaces painted and copied text while preserving stored values and edit text', () => {
     const c = make();
     c.setCellText(0, 0, '=1+1');
     c.setCellText(0, 1, 'hello');
@@ -1718,7 +1716,8 @@ describe('display override', () => {
     expect(c.getDisplay(0, 1)).toBe('hello');
     c.selection.setActive({ row: 0, col: 0 });
     c.selection.extendTo({ row: 0, col: 1 });
-    expect(c.copySelection()).toEqual([['=1+1', 'hello']]);
+    expect(c.copySelection()).toEqual([['was 2', 'hello']]);
+    expect(c.copySelection('edit')).toEqual([['=1+1', 'hello']]);
     // Editing starts from the stored text, not the overridden display.
     c.beginEdit(0, 0);
     expect(c.getEdit()?.draft).toBe('=1+1');

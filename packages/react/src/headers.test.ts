@@ -1,6 +1,8 @@
 import { describe, it, expect } from 'vitest';
 import { SizeManager, computeHeaderLayout, type ColumnNode } from '@ai-path/tb-core';
-import { columnHeaderCells, computeHeaderRowHeights, rowHeaderCells } from './headers.js';
+import {
+  columnHeaderCells, computeHeaderRowHeights, indexHeaderBands, positionHeaderBands, rowHeaderCells,
+} from './headers.js';
 import type { GridGeometry } from './geometry.js';
 
 const geom = (overrides: Partial<GridGeometry> = {}): GridGeometry => ({
@@ -178,5 +180,67 @@ describe('rowHeaderCells', () => {
     const cells = rowHeaderCells(geom(), 0, [0, 1, 2]);
     expect(cells.map((c) => c.label)).toEqual(['1', '2', '3']);
     expect(cells[1]).toMatchObject({ row: 1, y: 44, height: 20 });
+  });
+});
+
+describe('disjoint column windows', () => {
+  it('probes a bounded subset of a wide, ordered band even at the far edge', () => {
+    const count = 16_384;
+    const layout = computeHeaderLayout(Array.from({ length: count }, (_, col) => ({ headerName: String(col) })));
+    let reads = 0;
+    const track = (row: typeof layout.rows[number]) => new Proxy(row, {
+      get(target, key, receiver) {
+        if (typeof key === 'string' && /^\d+$/.test(key)) reads++;
+        return Reflect.get(target, key, receiver);
+      },
+    });
+    const colSizes = new SizeManager({ count, defaultSize: 50 });
+    const visible = [0, 1, count - 3, count - 2, count - 1];
+    const g = geom({ frozenCols: 2, colSizes });
+    const left = (count - 5) * 50;
+    const cells = columnHeaderCells(g, left, visible, { ...layout, rows: [track(layout.rows[0]!)] });
+    expect(cells.map(cell => cell.col)).toEqual(visible);
+    expect(reads).toBeLessThanOrEqual(visible.length * (Math.ceil(Math.log2(count)) + 2));
+
+    const reversed = indexHeaderBands(layout, i => count - 1 - i)[0]!;
+    reads = 0;
+    const moved = positionHeaderBands(g, left, visible, [{ ...reversed, cells: track(reversed.cells) }]);
+    expect(moved.map(cell => cell.col)).toEqual(visible.slice().reverse());
+    expect(reads).toBe(visible.length);
+  });
+
+  it('preserves letter order and definition order for a reversed sparse list', () => {
+    const visible: number[] = [];
+    visible[0] = 8;
+    visible[4] = 2;
+    visible[7] = 0;
+    const layout = computeHeaderLayout(Array.from({ length: 9 }, (_, col) => ({ headerName: String(col) })));
+    expect(columnHeaderCells(geom(), 0, visible, null).map(h => h.label)).toEqual(['I', 'C', 'A']);
+    expect(columnHeaderCells(geom(), 0, visible, layout).map(h => h.col)).toEqual([0, 2, 8]);
+  });
+
+  it('keeps the pinned part of a straddling group and emits its parent only once', () => {
+    const split = ['Near', 'Middle', 'Far'].map(headerName => ({
+      headerName, children: ['A', 'B', 'C', 'D'].map(letter => ({ headerName: headerName + letter })),
+    }));
+    const layout = computeHeaderLayout([{ headerName: 'All', children: split }]);
+    const g = geom({ frozenCols: 2 });
+    const cells = columnHeaderCells(g, 400, [0, 1, 10, 11], layout);
+    expect(cells.map(h => h.label)).toEqual(['All', 'Near', 'Far', 'NearA', 'NearB', 'FarC', 'FarD']);
+    expect(cells[0]).toMatchObject({ x: 40, width: 200, frozenGroup: true });
+    expect(cells[1]).toMatchObject({ x: 40, width: 100, frozenGroup: true });
+    expect(cells[2]).toMatchObject({ x: 40, width: 200, frozenGroup: false });
+    expect(columnHeaderCells(g, 40, [0, 1, 2, 3], layout)[1]!.width).toBe(160);
+  });
+
+  it('keeps crossing groups even when both endpoints are off screen after moves', () => {
+    const groups = ['A', 'B', 'C', 'D'].map(headerName => ({
+      headerName, children: [{ headerName: headerName + '1' }, { headerName: headerName + '2' }],
+    }));
+    const order = [6, 2, 0, 1, 3, 5, 4, 7];
+    const cells = columnHeaderCells(geom(), 200, [4], computeHeaderLayout(groups), i => order[i]!);
+    expect(cells.map(h => h.label)).toEqual(['A', 'C', 'D', 'D1']);
+    expect(cells[0]).toMatchObject({ x: -60, width: 250 });
+    expect(cells[3]).toMatchObject({ col: 4, width: 50 });
   });
 });
