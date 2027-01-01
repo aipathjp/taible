@@ -45,8 +45,12 @@ export function computeSparkline(
   const innerH = Math.max(1, height - pad * 2);
 
   if (kind === 'line') {
-    const min = Math.min(...nums);
-    const max = Math.max(...nums);
+    let min = Infinity;
+    let max = -Infinity;
+    for (const v of nums) {
+      min = Math.min(min, v);
+      max = Math.max(max, v);
+    }
     const span = max - min || 1;
     const points = nums.map((v, i) => ({
       x: nums.length === 1 ? pad + innerW / 2 : pad + (i * innerW) / (nums.length - 1),
@@ -57,7 +61,7 @@ export function computeSparkline(
 
   const bw = innerW / nums.length;
   if (kind === 'bar') {
-    const maxAbs = Math.max(...nums.map((v) => Math.abs(v))) || 1;
+    const maxAbs = nums.reduce((max, v) => Math.max(max, Math.abs(v)), 0) || 1;
     const bars = nums.map((v, i) => {
       const h = (Math.abs(v) / maxAbs) * innerH;
       return {

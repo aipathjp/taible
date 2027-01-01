@@ -9,7 +9,7 @@
  */
 
 import type { CellValue } from './types.js';
-import { aggregate, type AggregateFn } from './aggregate.js';
+import { aggregate, AggregateAccumulator, type AggregateFn } from './aggregate.js';
 
 export interface PivotConfig {
   /** Field names to group on rows (outer→inner). */
@@ -20,6 +20,14 @@ export interface PivotConfig {
   value: string;
   /** Aggregation function. */
   agg: AggregateFn;
+  /** Encode group labels as JSON scalars, keeping numeric and textual keys distinct. */
+  typedKeys?: boolean;
+  /** Maximum distinct row groups. Omit for no limit. */
+  maxRowGroups?: number;
+  /** Maximum distinct column groups. Omit for no limit. */
+  maxColumnGroups?: number;
+  /** Maximum dense intersections, excluding totals. Omit for no limit. */
+  maxCells?: number;
 }
 
 export interface PivotResult {
@@ -36,40 +44,58 @@ export interface PivotResult {
   grandTotal: number | null;
 }
 
-/** Join a key tuple into a stable map key (unit separator avoids collisions). */
+/** Preserve field boundaries even when a label contains a delimiter. */
 function joinKey(tuple: readonly string[]): string {
-  return tuple.join('');
+  return JSON.stringify(tuple);
 }
 
 /**
- * Order two distinct key tuples by their joined form. Keys come from de-duped
+ * Order two distinct key tuples by their first differing field. Keys come from de-duped
  * maps, so they are never equal — a two-way split suffices.
  */
 function compareTuples(a: readonly string[], b: readonly string[]): number {
-  return joinKey(a) < joinKey(b) ? -1 : 1;
+  const i = a.findIndex((part, index) => part !== b[index]);
+  return a[i]! < b[i]! ? -1 : 1;
 }
 
-function keyTuple(record: Record<string, CellValue>, fields: readonly string[]): string[] {
+function keyTuple(record: Record<string, CellValue>, fields: readonly string[], typed?: boolean): string[] {
   return fields.map((f) => {
     const v = record[f];
+    if (typed) {
+      if (typeof v === 'number' && !Number.isFinite(v)) throw new TypeError('Non-finite pivot group');
+      return JSON.stringify(v ?? null);
+    }
     return v === undefined || v === null ? '' : String(v);
   });
 }
 
+function limit(name: string, value?: number): number {
+  if (value === undefined) return Infinity;
+  if (!Number.isSafeInteger(value) || value <= 0) throw new RangeError(`${name} must be a positive integer`);
+  return value;
+}
+
 /** Cross-tabulate `records` per `config`. */
 export function pivot(records: ReadonlyArray<Record<string, CellValue>>, config: PivotConfig): PivotResult {
+  const maxRowGroups = limit('maxRowGroups', config.maxRowGroups);
+  const maxColumnGroups = limit('maxColumnGroups', config.maxColumnGroups);
+  const maxCells = limit('maxCells', config.maxCells);
   const rowKeyMap = new Map<string, string[]>();
   const colKeyMap = new Map<string, string[]>();
   // bucket[rowKey][colKey] -> values
   const buckets = new Map<string, Map<string, CellValue[]>>();
 
   for (const record of records) {
-    const rTuple = keyTuple(record, config.rows);
-    const cTuple = keyTuple(record, config.columns);
+    const rTuple = keyTuple(record, config.rows, config.typedKeys);
+    const cTuple = keyTuple(record, config.columns, config.typedKeys);
     const rKey = joinKey(rTuple);
     const cKey = joinKey(cTuple);
     rowKeyMap.set(rKey, rTuple);
     colKeyMap.set(cKey, cTuple);
+    // Check while discovering groups, before allocating the dense cross product.
+    if (rowKeyMap.size > maxRowGroups) throw new RangeError('Pivot exceeds maxRowGroups');
+    if (colKeyMap.size > maxColumnGroups) throw new RangeError('Pivot exceeds maxColumnGroups');
+    if (rowKeyMap.size * colKeyMap.size > maxCells) throw new RangeError('Pivot exceeds maxCells');
     let row = buckets.get(rKey);
     if (row === undefined) {
       row = new Map<string, CellValue[]>();
@@ -88,23 +114,25 @@ export function pivot(records: ReadonlyArray<Record<string, CellValue>>, config:
 
   const cells: (number | null)[][] = [];
   const rowTotals: (number | null)[] = [];
-  const colAccum: CellValue[][] = colKeys.map(() => []);
-  const allValues: CellValue[] = [];
+  const colAccum = colKeys.map(() => new AggregateAccumulator(config.agg));
+  const overall = new AggregateAccumulator(config.agg);
 
   for (const rTuple of rowKeys) {
     const rKey = joinKey(rTuple);
     const bucketRow = buckets.get(rKey);
-    const rowValues: CellValue[] = [];
+    const rowAccum = new AggregateAccumulator(config.agg);
     const line: (number | null)[] = [];
     colKeys.forEach((cTuple, j) => {
       const vals = bucketRow?.get(joinKey(cTuple)) ?? [];
       line.push(aggregate(vals, config.agg));
-      rowValues.push(...vals);
-      colAccum[j]!.push(...vals);
-      allValues.push(...vals);
+      for (const value of vals) {
+        rowAccum.add(value);
+        colAccum[j]!.add(value);
+        overall.add(value);
+      }
     });
     cells.push(line);
-    rowTotals.push(aggregate(rowValues, config.agg));
+    rowTotals.push(rowAccum.value());
   }
 
   return {
@@ -114,8 +142,8 @@ export function pivot(records: ReadonlyArray<Record<string, CellValue>>, config:
     colKeys,
     cells,
     rowTotals,
-    colTotals: colAccum.map((vals) => aggregate(vals, config.agg)),
-    grandTotal: aggregate(allValues, config.agg),
+    colTotals: colAccum.map((acc) => acc.value()),
+    grandTotal: overall.value(),
   };
 }
 

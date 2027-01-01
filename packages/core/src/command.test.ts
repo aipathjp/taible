@@ -24,8 +24,8 @@ function makeSetCommand(log: number[], value: number): Command {
 }
 
 describe('UndoManager basics', () => {
-  it('rejects invalid limit', () => {
-    expect(() => new UndoManager({ limit: 0 })).toThrow(RangeError);
+  it.each([0, -1, 1.5, Infinity, NaN])('rejects invalid limit %s', (limit) => {
+    expect(() => new UndoManager({ limit })).toThrow(RangeError);
   });
 
   it('executes, undoes, and redoes', () => {
@@ -224,5 +224,76 @@ describe('CompositeCommand', () => {
     expect(log).toEqual(['do:a', 'do:b']);
     composite.invert().apply();
     expect(log).toEqual(['do:a', 'do:b', 'undo:b', 'undo:a']);
+  });
+});
+
+it('does not resurrect entries cleared during a transaction', () => {
+  const manager = new UndoManager();
+  const log: number[] = [];
+  manager.transaction(() => {
+    manager.execute(makeSetCommand(log, 1));
+    manager.clear();
+    manager.execute(makeSetCommand(log, 2));
+  });
+  manager.undo();
+  expect(log).toEqual([1]);
+  expect(manager.canUndo()).toBe(false);
+});
+
+describe('history replay preflight', () => {
+  it('checks the inverse on undo and the original on redo before moving either stack', () => {
+    const manager = new UndoManager();
+    let count = 0;
+    let undoAllowed = false;
+    let redoAllowed = false;
+    const command: Command = {
+      label: 'adjust',
+      canApply: () => redoAllowed,
+      apply: () => { count++; },
+      invert: () => ({
+        label: 'revert',
+        canApply: () => undoAllowed,
+        apply: () => { count--; },
+        invert: () => command,
+      }),
+    };
+    manager.execute(command);
+    expect(manager.undo()).toBeNull();
+    expect([count, manager.undoDepth, manager.redoDepth]).toEqual([1, 1, 0]);
+    undoAllowed = true;
+    expect(manager.undo()).toBe(command);
+    expect(manager.redo()).toBeNull();
+    expect([count, manager.undoDepth, manager.redoDepth]).toEqual([0, 0, 1]);
+    redoAllowed = true;
+    expect(manager.redo()).toBe(command);
+    expect([count, manager.undoDepth, manager.redoDepth]).toEqual([1, 1, 0]);
+  });
+
+  it('preflights nested composites atomically alongside unguarded extension commands', () => {
+    const log: number[] = [];
+    const manager = new UndoManager();
+    let allowed = false;
+    const wrap = (command: Command): Command => ({
+      label: command.label,
+      apply: () => command.apply(),
+      canApply: () => allowed,
+      invert: () => wrap(command.invert()),
+    });
+    const mixed = new CompositeCommand([
+      makeSetCommand(log, 1),
+      new CompositeCommand([wrap(makeSetCommand(log, 2)), makeSetCommand(log, 3)]),
+    ]);
+    manager.execute(mixed);
+    expect(manager.undo()).toBeNull();
+    expect(log).toEqual([1, 2, 3]);
+    allowed = true;
+    expect(manager.undo()).toBe(mixed);
+    expect(log).toEqual([]);
+    allowed = false;
+    expect(manager.redo()).toBeNull();
+    expect(log).toEqual([]);
+    allowed = true;
+    expect(manager.redo()).toBe(mixed);
+    expect(log).toEqual([1, 2, 3]);
   });
 });

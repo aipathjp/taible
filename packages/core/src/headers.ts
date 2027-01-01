@@ -26,8 +26,60 @@
  *   keeping the child's leaf metadata (`field` etc.).
  */
 
+import type { CellAddress, CellValue } from './types.js';
+
+export interface CodecOption {
+  readonly value: string;
+  readonly label: string;
+}
+
+export type CellParseResult =
+  | { kind: 'value'; value: CellValue }
+  | { kind: 'clear' | 'same' | 'invalid' }
+  | { kind: 'choose'; choices: readonly CodecOption[] };
+
+/** A reviewed column converts in both directions at physical coordinates.
+ * Clipboard conversion only receives the formatted label. */
+export interface CellCodec {
+  format(value: CellValue, cell: CellAddress): string;
+  parse(text: string, cell: CellAddress): CellParseResult;
+  equals?(before: CellValue, after: CellValue): boolean;
+  toClipboard?(display: string, cell: CellAddress): string;
+}
+
+export interface InputReview {
+  mode: 'warn' | 'block';
+  validate(value: CellValue, cell: CellAddress, signal: AbortSignal): boolean | Promise<boolean>;
+}
+
+/** Maximum output allowed to leave a grid column. */
+export type ColumnCopyPolicy = 'display' | 'plainValue' | 'formula' | 'noCopy' | 'redact' | 'deny';
+
 /** Visibility rule for a node relative to its parent group's collapse state. */
 export type ShowWhen = 'always' | 'open' | 'closed';
+
+/**
+ * Convert displayed clipboard text to a stored value. Return null to reject
+ * an unknown or ambiguous label, or an empty string to clear the cell.
+ * String results are literal identifiers, never evaluated as formulas.
+ */
+export type PasteParser = (
+  text: string,
+  cell: { row: number; col: number; physicalRow: number; physicalCol: number },
+) => string | number | boolean | null;
+
+/**
+ * Space around cell text in CSS pixels (0–256 per side).
+ * Each omitted side inherits independently. Zero removes that side's inset.
+ */
+export interface CellPadding {
+  readonly top?: number;
+  readonly right?: number;
+  readonly bottom?: number;
+  readonly left?: number;
+}
+
+export type VerticalAlign = 'top' | 'middle' | 'bottom';
 
 export interface ColumnDef {
   /** Stable identifier. Auto-derived from tree position when omitted. */
@@ -40,18 +92,46 @@ export interface ColumnDef {
   readonly width?: number;
   /** Consumer-defined column type (stored only in core). */
   readonly type?: string;
+  /**
+   * Keep nonempty strings, including leading zeroes, formatted numbers and
+   * boolean-like text, without automatic conversion. Typed values keep their
+   * type. Use the engine's literal formula policy for untrusted '=' labels.
+   */
+  readonly preserveText?: boolean;
+  /**
+   * Defaults to the grid's clipboard mode. In edit mode, display and
+   * plainValue cap output at formatted text or the computed scalar. Formula
+   * permits the original input. noCopy keeps a column visible while refusing
+   * grid transfers. redact and deny also suppress presentation and summaries.
+   * Apply data authorization before passing any records to a browser.
+   */
+  readonly copyPolicy?: ColumnCopyPolicy;
   /** Custom editor kind registered in the view layer's editor registry. */
   readonly editor?: string;
   /** Whether UI editing should be allowed for this column. */
   readonly editable?: boolean;
+  /** Allow interactive filtering when enabled by the table. Defaults to true. */
+  readonly filterable?: boolean;
+  /** Allow interactive sorting when enabled by the table. Defaults to true. */
+  readonly sortable?: boolean;
   /** Preferred text alignment. */
   readonly align?: 'left' | 'center' | 'right';
+  /** Text insets and vertical placement. Cell metadata can override individual sides. */
+  readonly cellPadding?: CellPadding;
+  readonly verticalAlign?: VerticalAlign;
   /** Excel-style number format pattern. */
   readonly format?: string;
   /** Dropdown/autocomplete option list. */
   readonly options?: readonly string[];
   /** Maximum edit length for default text input handling. */
   readonly maxLength?: number;
+  /** Inverse of a display formatter for clipboard input. */
+  readonly parsePaste?: PasteParser;
+  /** These settings require planPaste / applyPastePlan for user writes.
+   * Synchronous editors never commit an unchecked draft. */
+  readonly codec?: CellCodec;
+  readonly review?: InputReview;
+  readonly emptyValue?: '' | 0 | null;
   /** Wrap cell text onto multiple lines when it exceeds the column width. */
   readonly wrap?: boolean;
   /**

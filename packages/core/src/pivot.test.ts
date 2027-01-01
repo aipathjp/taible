@@ -103,3 +103,59 @@ describe('pivotToMatrix', () => {
     expect(last[1]).toBe('');
   });
 });
+
+describe('pivot limits', () => {
+  const config = { rows: ['region'], columns: ['product'], value: 'units', agg: 'sum' } as const;
+
+  it('checks the dense output size, including empty intersections, as groups appear', () => {
+    const sparse = [records[0]!, records[3]!, records[4]!];
+    let reads = 0;
+    const tracked = sparse.map(row => ({ ...row, get units() { reads++; return row.units!; } }));
+    expect(() => pivot(tracked, { ...config, maxCells: 3 })).toThrow('maxCells');
+    expect(reads).toBe(1);
+    expect(() => pivot(records, { ...config, maxRowGroups: 1 })).toThrow('maxRowGroups');
+    expect(() => pivot(records, { ...config, maxColumnGroups: 1 })).toThrow('maxColumnGroups');
+    expect(pivot(records, { ...config, maxCells: 4, maxRowGroups: 2, maxColumnGroups: 2 }))
+      .toEqual(pivot(records, config));
+  });
+
+  it('rejects invalid limits even without input records', () => {
+    for (const limit of [NaN, Infinity, -2, 0, 0.25, Number.MAX_SAFE_INTEGER + 1]) {
+      expect(() => pivot([], { ...config, maxCells: limit })).toThrow(RangeError);
+    }
+  });
+
+  it('computes row, column and grand statistics from original values', () => {
+    const median = pivot(records, { ...config, agg: 'median' });
+    expect(median.cells).toEqual([[6.5, 20], [5, 7]]);
+    expect(median.rowTotals).toEqual([10, 6]);
+    expect(median.colTotals).toEqual([5, 13.5]);
+    expect(median.grandTotal).toBe(7);
+    expect(pivot(records, { ...config, agg: 'avg' }).grandTotal).toBe(9);
+    expect(pivot([], { ...config, agg: 'count' }).grandTotal).toBe(0);
+    expect(pivot([], config).grandTotal).toBeNull();
+  });
+});
+
+describe('pivot identities', () => {
+  it('preserves boundaries of compound keys containing delimiters', () => {
+    const records = [
+      { a: 'x\u001fy', b: 'z', v: 2 },
+      { a: 'x', b: 'y\u001fz', v: 3 },
+      { a: 'x', b: 'z', v: 4 },
+    ];
+    const p = pivot(records, { rows: ['a', 'b'], columns: [], value: 'v', agg: 'sum' });
+    expect(p.rowKeys).toEqual([['x', 'y\u001fz'], ['x', 'z'], ['x\u001fy', 'z']]);
+    expect(p.rowTotals).toEqual([3, 4, 2]);
+  });
+
+  it('supports typed labels without changing the default string grouping', () => {
+    const records = [{ k: 1, n: 2 }, { k: '1', n: 4 }, { k: null, n: 7 }];
+    const config = { rows: ['k'], columns: [], value: 'n', agg: 'sum' } as const;
+    expect(pivot(records, config).rowTotals).toEqual([7, 6]);
+    const typed = pivot(records, { ...config, typedKeys: true });
+    expect(typed.rowKeys).toEqual([['"1"'], ['1'], ['null']]);
+    expect(typed.rowTotals).toEqual([4, 2, 7]);
+    expect(() => pivot([{ k: Infinity }], { ...config, typedKeys: true })).toThrow('Non-finite');
+  });
+});

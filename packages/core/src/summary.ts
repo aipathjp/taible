@@ -62,55 +62,33 @@ function isNonEmpty(value: CellValue): boolean {
  *   `sum` is 0, `avg` is 0, and `min`/`max` are 0.
  */
 export function summarize(values: readonly CellValue[], fn: SummaryFn): number {
-  if (fn === 'count') {
-    let n = 0;
-    for (const v of values) {
-      if (isNonEmpty(v)) {
-        n++;
-      }
-    }
-    return n;
-  }
-
-  const numbers: number[] = [];
-  for (const v of values) {
-    const n = toNumberOrNull(v);
-    if (n !== null) {
-      numbers.push(n);
-    }
-  }
-
-  switch (fn) {
-    case 'countNumbers':
-      return numbers.length;
-    case 'sum':
-      return numbers.reduce((a, b) => a + b, 0);
-    case 'avg':
-      return numbers.length === 0 ? 0 : numbers.reduce((a, b) => a + b, 0) / numbers.length;
-    case 'min':
-      return numbers.length === 0 ? 0 : Math.min(...numbers);
-    case 'max':
-      return numbers.length === 0 ? 0 : Math.max(...numbers);
-    /* v8 ignore start -- exhaustive switch; SummaryFn has no other members */
-    default:
-      return 0;
-    /* v8 ignore stop */
-  }
+  return summarizeColumn(values.length, (row) => values[row]!, fn);
 }
 
-/**
- * Aggregate a column described by a lazy row accessor. Equivalent to
- * {@link summarize} over `[getValue(0), …, getValue(rowCount - 1)]` but without
- * allocating the intermediate array for non-collecting functions.
- */
+/** Compute a statistic in a single pass over a lazy column, without materializing it. */
 export function summarizeColumn(
   rowCount: number,
   getValue: (row: number) => CellValue,
   fn: SummaryFn,
 ): number {
-  const values: CellValue[] = [];
+  let count = 0;
+  let result = fn === 'min' ? Infinity : fn === 'max' ? -Infinity : 0;
   for (let row = 0; row < rowCount; row++) {
-    values.push(getValue(row));
+    const value = getValue(row);
+    if (fn === 'count') {
+      if (isNonEmpty(value)) count++;
+      continue;
+    }
+    const n = toNumberOrNull(value);
+    if (n === null) continue;
+    count++;
+    switch (fn) {
+      case 'min': result = Math.min(result, n); break;
+      case 'max': result = Math.max(result, n); break;
+      case 'sum':
+      case 'avg': result += n; break;
+    }
   }
-  return summarize(values, fn);
+  if (fn === 'count' || fn === 'countNumbers' || count === 0) return count;
+  return fn === 'avg' ? result / count : result;
 }
