@@ -32,50 +32,18 @@ const FULLWIDTH_DIGIT_OFFSET = 0xfee0;
  * Other characters pass through untouched.
  */
 function fullwidthDigitsToAscii(input: string): string {
-  let out = '';
-  for (const ch of input) {
-    // Iterating a string yields whole code points, so codePointAt(0) is defined.
-    /* v8 ignore start -- ?? 0 fallback is unreachable for an iterated character */
-    const code = ch.codePointAt(0) ?? 0;
-    /* v8 ignore stop */
-    if (code >= 0xff10 && code <= 0xff19) {
-      out += String.fromCodePoint(code - FULLWIDTH_DIGIT_OFFSET);
-    } else {
-      out += ch;
-    }
-  }
-  return out;
+  // All full-width digits are single UTF-16 code units.
+  return input.replace(/[０-９]/g, ch => String.fromCharCode(ch.charCodeAt(0) - FULLWIDTH_DIGIT_OFFSET));
 }
 
-/**
- * True when `s` parses as a finite JS number. Callers pass a non-empty
- * trimmed string; an empty string would yield `Number('') === 0` which we
- * reject explicitly to avoid treating blanks as numeric.
- */
-function isNumericString(s: string): boolean {
-  /* v8 ignore start -- callers guard against empty strings before calling */
-  if (s.length === 0) {
-    return false;
-  }
-  /* v8 ignore stop */
-  const n = Number(s);
-  return Number.isFinite(n);
-}
-
-/**
- * Validate that the captured groups of {@link DATE_RE} form a real calendar
- * day (month 1–12, day 1–31). Returns the zero-padded `yyyy-mm-dd` form, or
- * `undefined` when out of range.
- */
-function canonicalizeDate(year: string, month: string, day: string): string | undefined {
-  const m = Number(month);
-  const d = Number(day);
-  if (m < 1 || m > 12 || d < 1 || d > 31) {
-    return undefined;
-  }
-  const mm = String(m).padStart(2, '0');
-  const dd = String(d).padStart(2, '0');
-  return `${year}-${mm}-${dd}`;
+/** Use the same required captures and bounds for inference and normalization. */
+function canonicalizeDate(text: string): string | undefined {
+  const match = DATE_RE.exec(text);
+  if (!match) return undefined;
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (!(month >= 1 && month <= 12 && day >= 1 && day <= 31)) return undefined;
+  return [text.slice(0, 4), String(month).padStart(2, '0'), String(day).padStart(2, '0')].join('-');
 }
 
 /**
@@ -111,24 +79,10 @@ export function inferCellType(value: unknown): InferredType {
     if (trimmed === 'true' || trimmed === 'false') {
       return 'boolean';
     }
-    if (isNumericString(trimmed)) {
-      const n = Number(trimmed);
-      return Number.isInteger(n) ? 'integer' : 'number';
-    }
-    const match = DATE_RE.exec(trimmed);
-    if (match) {
-      // Capture groups are guaranteed present when the regex matches.
-      const [, year, month, day] = match;
-      /* v8 ignore start -- year/month/day are always captured on a regex match */
-      if (year === undefined || month === undefined || day === undefined) {
-        return 'string';
-      }
-      /* v8 ignore stop */
-      if (canonicalizeDate(year, month, day) !== undefined) {
-        return 'date';
-      }
-    }
-    return 'string';
+    // Empty strings were handled above, so Number('') cannot introduce a zero.
+    const n = Number(trimmed);
+    if (Number.isFinite(n)) return Number.isInteger(n) ? 'integer' : 'number';
+    return canonicalizeDate(trimmed) === undefined ? 'string' : 'date';
   }
 
   // Non-primitive (object, array, function, symbol, bigint) → treat as string.
@@ -208,18 +162,7 @@ export function normalizeValue(value: unknown, type: InferredType): unknown {
   if (type === 'date') {
     const raw = typeof value === 'string' ? value : String(value);
     const trimmed = fullwidthDigitsToAscii(raw.trim());
-    const match = DATE_RE.exec(trimmed);
-    if (match) {
-      const [, year, month, day] = match;
-      /* v8 ignore start -- year/month/day are always captured on a regex match */
-      if (year === undefined || month === undefined || day === undefined) {
-        return trimmed;
-      }
-      /* v8 ignore stop */
-      const canon = canonicalizeDate(year, month, day);
-      return canon ?? trimmed;
-    }
-    return trimmed;
+    return canonicalizeDate(trimmed) ?? trimmed;
   }
 
   // 'string'
@@ -242,9 +185,6 @@ function trigrams(s: string): Set<string> {
 
 /** Jaccard similarity of two trigram sets; two empty sets count as identical. */
 function jaccard(a: Set<string>, b: Set<string>): number {
-  if (a.size === 0 && b.size === 0) {
-    return 1;
-  }
   let intersection = 0;
   for (const g of a) {
     if (b.has(g)) {
@@ -252,10 +192,8 @@ function jaccard(a: Set<string>, b: Set<string>): number {
     }
   }
   const union = a.size + b.size - intersection;
-  // union === 0 only when both sets are empty, already handled above.
-  /* v8 ignore start -- union === 0 branch is unreachable after the empty-set guard */
+  // A zero union means both signatures are empty.
   return union === 0 ? 1 : intersection / union;
-  /* v8 ignore stop */
 }
 
 /**
@@ -317,11 +255,8 @@ export function detectDuplicateRows(
     for (let j = i + 1; j < rows.length; j++) {
       const a = signatures[i];
       const b = signatures[j];
-      /* v8 ignore start -- indices i,j are always in range of signatures */
-      if (a === undefined || b === undefined) {
-        continue;
-      }
-      /* v8 ignore stop */
+      // Array.map preserves holes in sparse datasets.
+      if (a === undefined || b === undefined) continue;
       if (jaccard(a, b) >= threshold) {
         union(i, j);
       }
@@ -330,6 +265,7 @@ export function detectDuplicateRows(
 
   const groups = new Map<number, number[]>();
   for (let i = 0; i < rows.length; i++) {
+    if (signatures[i] === undefined) continue;
     const root = find(i);
     const bucket = groups.get(root);
     if (bucket === undefined) {

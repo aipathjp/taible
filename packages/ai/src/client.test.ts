@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { AIClient } from './client.js';
 import { MockProvider, type AIProvider, type GenerateTextRequest } from './provider.js';
 
@@ -131,6 +131,56 @@ describe('AIClient', () => {
     await expect(client.generateText({ prompt: 'p' })).rejects.toThrow(
       'MockProvider: text queue exhausted',
     );
+  });
+
+  it('checks ceilings before reserving a call or contacting the provider', async () => {
+    const provider = new MockProvider({ texts: ['ok'], objects: [{}] });
+    const text = vi.spyOn(provider, 'generateText');
+    const object = vi.spyOn(provider, 'generateObject');
+    const limits = { maxOutputTokens: 4, maxCalls: 2 };
+    const client = new AIClient(provider, limits);
+    limits.maxOutputTokens = limits.maxCalls = 200;
+    await expect(client.generateText({ prompt: 'p', maxOutputTokens: 5 })).rejects.toThrow('maxOutputTokens (4)');
+    await expect(client.generateObject({ prompt: 'p', schema: {}, maxOutputTokens: 5 })).rejects.toThrow('maxOutputTokens');
+    expect(client.getCallCount()).toBe(0);
+    expect(text).not.toHaveBeenCalled();
+    expect(object).not.toHaveBeenCalled();
+
+    let reads = 0;
+    await client.generateText({ prompt: 'p', get maxOutputTokens() { return ++reads === 1 ? 3 : 100; } });
+    await client.generateObject({ prompt: 'p', schema: {}, maxOutputTokens: 4 });
+    expect(reads).toBe(1);
+    expect(text.mock.calls[0]![0].maxOutputTokens).toBe(3);
+    expect(object.mock.calls[0]![0].maxOutputTokens).toBe(4);
+    await expect(client.generateText({ prompt: 'p' })).rejects.toThrow('maxCalls (2)');
+  });
+
+  it('validates numeric limits and allows zero only as a closed call budget', async () => {
+    const provider = new MockProvider();
+    const client = new AIClient(provider);
+    for (const bad of [-1, 1.5, Infinity, NaN, 2 ** 53, null, '4'] as number[]) {
+      expect(() => new AIClient(provider, { maxOutputTokens: bad })).toThrow('maxOutputTokens');
+      expect(() => new AIClient(provider, { maxCalls: bad })).toThrow('maxCalls');
+      await expect(client.generateText({ prompt: 'p', maxOutputTokens: bad })).rejects.toThrow('maxOutputTokens');
+    }
+    expect(() => new AIClient(provider, { maxOutputTokens: 0 })).toThrow('maxOutputTokens');
+    await expect(client.generateObject({ prompt: 'p', schema: {}, maxOutputTokens: 0 })).rejects.toThrow('maxOutputTokens');
+    expect(client.getCallCount()).toBe(0);
+    const closed = new AIClient(provider, { maxCalls: 0 });
+    await expect(closed.generateText({ prompt: 'p' })).rejects.toThrow('maxCalls (0)');
+    expect(closed.getCallCount()).toBe(0);
+  });
+
+  it('reserves slots synchronously, including provider failures', async () => {
+    const provider = new MockProvider();
+    const send = vi.spyOn(provider, 'generateText');
+    const client = new AIClient(provider, { maxCalls: 1 });
+    const first = client.generateText({ prompt: 'p' });
+    const second = client.generateText({ prompt: 'p' });
+    await expect(first).rejects.toThrow('queue exhausted');
+    await expect(second).rejects.toThrow('maxCalls');
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(client.getCallCount()).toBe(1);
   });
 
   it('resetUsage zeroes usage but keeps the call count', async () => {
