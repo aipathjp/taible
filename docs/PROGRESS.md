@@ -4,6 +4,8 @@
 
 ## 1.0.0
 
+[導入企業向け日本語ガイド](./guides/ja/1.0/) には、画面例付きの操作手順と、移行時に使える9項目の確認表があります。
+
 公開版のライセンスは `GPL-3.0-only` です。旧版の許諾範囲と別途の書面許諾については
 [配布時の通知](https://github.com/aipathjp/taible/blob/main/NOTICE) を確認してください。
 パッケージ名 `@ai-path/tb-*`、`LatticaGrid`、既存の `lattica-*` 識別子を維持しています。

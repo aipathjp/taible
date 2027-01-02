@@ -10,6 +10,8 @@ version. The `@ai-path/tb-*` package names and `LatticaGrid` remain available.
 Clipboard operations now use displayed values by default. Review the
 [migration guide](docs/USAGE.md#upgrading-from-0x) before upgrading.
 
+**[導入企業向け日本語ガイド](docs/guides/ja/1.0/)** では、1.0 の変更点と操作例、移行手順、受け入れ確認表を PDF と HTML で提供しています。
+
 ## Quick start
 
 In an application with React and React DOM 18 or newer, install the packages

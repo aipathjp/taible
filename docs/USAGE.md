@@ -5,6 +5,8 @@ and file conversion, or both. The examples target the public 1.0.0 API.
 
 ## Upgrading from 0.x
 
+[導入企業向け日本語ガイド](https://github.com/aipathjp/taible/tree/main/docs/guides/ja/1.0) から、操作例と移行手順、受け入れ確認表をダウンロードできます。
+
 1. Review the [public license](https://github.com/aipathjp/taible/blob/main/LICENSE)
    and [notice](https://github.com/aipathjp/taible/blob/main/NOTICE). The public
    release uses `GPL-3.0-only`. Earlier MIT terms continue to apply to the
